@@ -4,30 +4,33 @@ Application de bureau (Python / Tkinter) pour **construire et analyser des plans
 
 ## Fonctions
 
-| Onglet | Famille de plans | Contenu |
-|---|---|---|
-| 1. Criblage | Plackett-Burman (8 à 32 essais) ou fractions 2^(k−p) | Repérer les facteurs influents avec un minimum d'essais |
-| 2. Factoriel | Plans complets et fractionnaires à 2 niveaux | Générateurs, résolution, structure d'alias, effets et interactions, réduction du modèle, prévision, optimisation |
-| 3. Taguchi | Tableaux orthogonaux L4 à L32 (2, 3 ou 5 niveaux) | Interactions, niveau fictif, rapport signal/bruit (4 types), ANOVA, contributions, niveaux optimaux, intervalle de confirmation, prévision |
-| 4. Surface | Composite centré (circonscrit, à faces centrées, inscrit), Box-Behnken | Modèle du second degré, point stationnaire, lignes de niveau, surface 3D, optimisation |
-| 5. Mélange | Réseau simplexe, centroïde, sommets extrêmes | Modèles de Scheffé (linéaire à cubique), pseudo-composants, diagramme ternaire, optimisation |
+| Onglet       | Famille de plans                                                       | Contenu                                                                                                                                     |
+|---           |---                                                                     |---                                                                                                                                          |
+| 1. Criblage  | Plackett-Burman (8 à 32 essais) ou fractions 2^(k−p)                   | Repérer les facteurs influents avec un minimum d'essais                                                                                     |
+| 2. Factoriel | Plans complets et fractionnaires à 2 niveaux                           | Générateurs, résolution, structure d'alias, effets et interactions, réduction du modèle, prévision, optimisation                            |
+| 3. Taguchi   | Tableaux orthogonaux L4 à L32 (2, 3 ou 5 niveaux)                      | Interactions, niveau fictif, rapport signal/bruit (4 types), ANOVA, contributions, niveaux optimaux, intervalle de confirmation, prévision  |
+| 4. Surface   | Composite centré (circonscrit, à faces centrées, inscrit), Box-Behnken | Modèle du second degré, point stationnaire, lignes de niveau, surface 3D, optimisation                                                      |
+| 5. Mélange   | Réseau simplexe, centroïde, sommets extrêmes                           | Modèles de Scheffé (linéaire à cubique), pseudo-composants, diagramme ternaire, optimisation                                                |
 
 Chaque famille suit les mêmes sous-onglets :
 
 1. **Plan** : définition des facteurs, options, génération de la matrice d'essais (ordre aléatoire reproductible), saisie des réponses dans le tableau, collage depuis un tableur, export CSV.
+   - **Importer un plan complété** : exporter le plan en CSV, ajouter une ou plusieurs colonnes de réponses dans un tableur (une colonne avec un nom par réponse), puis « Importer un plan complété… » (ou coller le tableau entier dans « Saisir / coller des réponses… »). Les lignes sont rattachées aux essais par l'ordre standard (le fichier peut avoir été trié ou remis dans un autre ordre), les colonnes du plan (ordres, type de point, facteurs) sont reconnues et vérifiées, et le programme refuse un fichier qui ne correspond pas au plan affiché (autres facteurs, autre graine). Si un plan est déjà affiché, le fichier est contrôlé par rapport à lui. Sinon (programme relancé, plan non régénéré), le plan est reconstruit à partir du fichier : les facteurs sont reconnus dans le fichier (colonnes placées après les colonnes du plan et avant les réponses, à peu de valeurs différentes) ou pris dans le tableau « Facteurs » si ses noms figurent dans le fichier, et ce tableau est aligné sur le fichier (criblage, factoriel et surface ; pour Taguchi et mélange, régénérer d'abord le plan). Les options sont aussi retrouvées (répétitions, points centraux, plan complet ou fractionnaire, ordre aléatoire) ; les générateurs d'une fraction ne le sont pas. Un plan reconstruit n'a pas les informations de construction d'origine (alias, générateurs). Séparateurs reconnus : point-virgule, tabulation, virgule ; virgule ou point décimal.
 2. **Analyse** : ANOVA, effets, coefficients, équations (unités codées et réelles), R² / R² ajusté / R² prévu, observations inhabituelles, normalité des résidus, graphiques (Pareto, Daniel, effets principaux, interactions, cube, résidus).
 3. **Graphiques du modèle** (factoriel, surface, mélange).
 4. **Prévision et optimisation** : valeurs prévues avec intervalles de confiance et de prévision ; optimisation multi-réponses par fonction de désirabilité (Derringer et Suich).
+
+**Copie vers Writer et Calc** : chaque fenêtre de résultats (analyse, graphiques du modèle, prévision, optimisation) a trois boutons : « Copier le texte » (texte à chasse fixe), « Copier pour Writer (tableaux) » (titre, lignes et vrais tableaux ; nécessite `xclip`, ou `wl-copy` sous Wayland, sinon le texte est copié) et « Copier pour Calc (tableaux) » (tableaux séparés par des tabulations, nombres à pleine précision avec virgule décimale, un titre avant chaque tableau). Le tableau du plan se copie de la même façon (« Copier pour Calc » / « Copier pour Writer »).
 
 L'onglet **Rapport** rassemble les résultats calculés : on choisit ceux à inclure et on exporte une page HTML autonome (plans, textes et graphiques). Le **projet** complet (plans, réponses, résultats) s'enregistre dans un fichier `.doeproj` que l'on peut rouvrir.
 
 ## Installation
 
 ```bash
-sudo apt install -y r-base r-cran-jsonlite python3-tk python3-pil.imagetk
+sudo apt install -y r-base r-cran-jsonlite python3-tk python3-pil.imagetk xclip
 ```
 
-`python3-pil.imagetk` est facultatif (affichage optimisé des graphiques).
+`python3-pil.imagetk` est facultatif (affichage optimisé des graphiques) ; `xclip` (`wl-clipboard` sous Wayland) l'est aussi : il permet de coller de vrais tableaux dans Writer.
 
 ## Lancement
 
@@ -38,16 +41,16 @@ python3 doe.py
 
 ## Fichiers
 
-| Fichier | Rôle |
-|---|---|
-| `doe.py` | Interface Tkinter, gestion des plans, du rapport et du projet |
-| `cli_doe.R` | Passerelle : lit `params.json` et `plan.csv`, écrit `resultat.json` et les graphiques PNG |
-| `plans_doe.R` | Construction des plans (criblage, factoriel, Taguchi, surface, mélange) |
-| `moteur_doe.R` | Moteur de modélisation, prévision, optimisation |
-| `taguchi_doe.R` | Analyse des plans de Taguchi |
-| `graphiques_doe.R` | Tous les graphiques |
-| `telegram_bot_doe.py` | Bot Telegram (voir ci-dessous) |
-| `icons/DOE.png` | Icône |
+| Fichier               | Rôle                                                                                      |
+|---                    |---                                                                                        |
+| `doe.py`              | Interface Tkinter, gestion des plans, du rapport et du projet                             |
+| `cli_doe.R`           | Passerelle : lit `params.json` et `plan.csv`, écrit `resultat.json` et les graphiques PNG |
+| `plans_doe.R`         | Construction des plans (criblage, factoriel, Taguchi, surface, mélange)                   |
+| `moteur_doe.R`        | Moteur de modélisation, prévision, optimisation                                           |
+| `taguchi_doe.R`       | Analyse des plans de Taguchi                                                              |
+| `graphiques_doe.R`    | Tous les graphiques                                                                       |
+| `telegram_bot_doe.py` | Bot Telegram (voir ci-dessous)                                                            |
+| `icons/DOE.png`       | Icône                                                                                     |
 
 Les cinq fichiers R doivent rester dans le même dossier que `doe.py`.
 

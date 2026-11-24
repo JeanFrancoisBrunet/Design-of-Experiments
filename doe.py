@@ -370,10 +370,292 @@ def lire_tableau_texte(texte):
 
 
 # =============================================================================
+#  Copie vers Writer et Calc ; import d'un plan exporté (CSV) et complété
+# =============================================================================
+def cellule_tableur(v):
+    """Cellule pour un tableur français : nombres à pleine précision, virgule décimale, case vide si absent."""
+    if v is None or (isinstance(v, float) and math.isnan(v)):
+        return ""
+    if isinstance(v, bool):
+        return "oui" if v else "non"
+    if isinstance(v, int):
+        return str(v)
+    if isinstance(v, float):
+        return str(int(v)) if v == int(v) and abs(v) < 1e15 else repr(v).replace(".", ",")
+    return " ".join(str(v).split())
+
+
+def tableau_tsv(cols, rows, entetes=None):
+    """Tableau séparé par des tabulations (collage direct dans Calc)."""
+    lignes = ["\t".join(" ".join(str(c).split()) for c in (entetes or cols))]
+    lignes += ["\t".join(cellule_tableur(v) for v in r) for r in rows]
+    return "\n".join(lignes)
+
+
+def tableau_html(cols, rows, entetes=None, libre=False):
+    """Tableau HTML à bordures (collage dans Writer : vrai tableau)."""
+    esc = html.escape
+    ent = entetes or [str(c) if libre else libelle(c) for c in cols]
+    out = ['<table border="1" cellspacing="0" cellpadding="3" style="border-collapse:collapse">',
+           "<tr>" + "".join(f"<th>{esc(str(c))}</th>" for c in ent) + "</tr>"]
+    for r in rows:
+        out.append("<tr>" + "".join(f'<td align="{"left" if j == 0 else "right"}">{esc(fmt_cellule(c, v, libre))}</td>'
+                                    for j, (c, v) in enumerate(zip(cols, r))) + "</tr>")
+    out.append("</table>")
+    return "\n".join(out)
+
+
+def document_html(corps):
+    return ('<html><head><meta charset="utf-8"></head><body style="font-family:sans-serif">\n' + corps + "\n</body></html>")
+
+
+def copier_presse_papiers(root, texte, contenu_html=None):
+    """Copie dans le presse-papiers : en HTML si possible (xclip ou wl-copy : Writer reçoit de vrais tableaux), sinon en texte.
+    Retourne « html » ou « texte »."""
+    if contenu_html is not None:
+        wayland = os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland"
+        outils = [["wl-copy", "--type", "text/html"], ["xclip", "-selection", "clipboard", "-t", "text/html"]]
+        if not wayland:
+            outils.reverse()
+        for cmd in outils:
+            if shutil.which(cmd[0]):
+                try:
+                    pr = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    pr.stdin.write(contenu_html.encode("utf-8"))
+                    pr.stdin.close()
+                    time.sleep(0.15)
+                    if pr.poll() in (None, 0):
+                        return "html"
+                except Exception:
+                    pass
+    root.clipboard_clear()
+    root.clipboard_append(texte + "\n")
+    root.update()                          # le contenu reste disponible après la fermeture éventuelle de la fenêtre
+    return "texte"
+
+
+def _entete_csv(texte):
+    texte = texte.replace("\ufeff", "").replace("\r", "")
+    lignes = [l for l in texte.split("\n") if l.strip()]
+    return texte, lignes
+
+
+def _separateur_csv(ligne):
+    for sep in ("\t", ";"):
+        if sep in ligne:
+            return sep
+    return "," if "," in ligne else None
+
+
+def lire_csv_brut(texte):
+    """Texte CSV (tabulation, point-virgule, virgule ou espaces) -> (noms de colonnes, lignes de cellules texte)."""
+    texte, lignes = _entete_csv(texte)
+    if not lignes:
+        raise ErreurDOE("Aucune donnée.")
+    sep = _separateur_csv(lignes[0])
+    if sep is None:
+        rangees = [l.split() for l in lignes]
+    else:
+        rangees = [[c.strip() for c in r] for r in csv.reader(lignes, delimiter=sep)]
+    larg = max(len(r) for r in rangees)
+    rangees = [r + [""] * (larg - len(r)) for r in rangees]
+    noms = [c.strip().strip('"') for c in rangees[0]]
+    return noms, [r for r in rangees[1:] if any(c.strip() for c in r)]
+
+
+def ressemble_plan_exporte(p, texte):
+    """Vrai si le texte est un tableau avec une ligne de noms contenant des colonnes du plan (ordres, type de point, facteurs)."""
+    try:
+        noms, _ = lire_csv_brut(texte)
+    except ErreurDOE:
+        return False
+    connus = {c.lower() for c in SYSTEME} | {f.lower() for f in p.noms_facteurs}
+    texteux = []
+    for c in noms:
+        try:
+            convertir_reponse(c)
+            texteux.append(False)
+        except ErreurDOE:
+            texteux.append(True)
+    return any(n.lower() in connus for n in noms) and any(texteux)
+
+
+def _egal_plan(a, b):
+    try:
+        fa, fb = convertir_reponse(a), (b if isinstance(b, (int, float)) else convertir_reponse(b))
+        if fa is None or fb is None:
+            return str(a).strip() == str(b).strip()
+        return abs(fa - fb) <= 1e-3 * max(1.0, abs(fb))
+    except ErreurDOE:
+        return str(a).strip().lower() == str(b).strip().lower()
+
+
+def plan_depuis_csv(famille, noms_facteurs, texte):
+    """Reconstruit un plan à partir d'un plan exporté (CSV), sans régénération : les facteurs sont ceux dont les noms sont donnés
+    (quantitatifs si toutes leurs valeurs sont numériques, qualitatifs sinon). Les réponses sont ensuite importées par importer_plan_csv."""
+    noms, rangees = lire_csv_brut(texte)
+    if not rangees:
+        raise ErreurDOE("Le fichier ne contient aucune ligne de données.")
+    bas = {n.lower(): j for j, n in enumerate(noms) if n}
+    systeme = {c.lower() for c in SYSTEME}
+    if not noms_facteurs or any(f.lower() not in bas for f in noms_facteurs):
+        # noms du formulaire absents du fichier : facteurs = colonnes de tête (après les colonnes système) qui prennent peu de valeurs
+        # différentes ; la première colonne presque toujours différente (mesures) et les suivantes sont des réponses
+        noms_facteurs = []
+        n = len(rangees)
+        for j, nom in enumerate(noms):
+            if not nom or nom.lower() in systeme:
+                continue
+            distinctes = len({r[j].strip() for r in rangees})
+            if any(r[j].strip() == "" for r in rangees) or distinctes > max(3, n // 2):
+                break
+            noms_facteurs.append(nom)
+        if len(noms_facteurs) < 2:
+            raise ErreurDOE("Impossible de reconnaître les facteurs du fichier (au moins deux colonnes de facteurs, placées avant les colonnes de réponses). "
+                            "Saisir les noms des facteurs dans le tableau « Facteurs » puis recommencer.")
+    cols, facteurs = {}, []
+    for c in SYSTEME:
+        if c.lower() in bas:
+            j = bas[c.lower()]
+            try:
+                cols[c] = [r[j] if c == "Type_point" else int(float(r[j].replace(",", "."))) for r in rangees]
+            except ValueError:
+                raise ErreurDOE(f"La colonne {c} du fichier contient une valeur non numérique.")
+    for f in noms_facteurs:
+        j = bas[f.lower()]
+        cel = [r[j].strip() for r in rangees]
+        if any(c == "" for c in cel):
+            raise ErreurDOE(f"La colonne « {f} » du fichier contient des cellules vides.")
+        try:
+            vals = [float(c.replace(",", ".")) for c in cel]
+            cols[f] = vals
+            facteurs.append({"nom": f, "type": "num", "bas": min(vals), "haut": max(vals)})
+        except ValueError:
+            cols[f] = cel
+            facteurs.append({"nom": f, "type": "cat", "niveaux": list(dict.fromkeys(cel))})
+    if "Ordre_essai" not in cols:
+        cols = {"Ordre_essai": list(range(1, len(rangees) + 1)), **cols}
+    if "Ordre_standard" not in cols:
+        cols["Ordre_standard"] = list(range(1, len(rangees) + 1))
+    return Plan(famille, facteurs, cols, {}, "Plan reconstruit depuis un fichier importé", ["Plan reconstruit à partir d'un fichier CSV (la construction d'origine n'est pas connue)."])
+
+
+def options_deduites(p):
+    """Options de construction retrouvées à partir d'un plan reconstruit : répétitions, points centraux, plan complet ou fractionnaire,
+    ordre aléatoire. Retourne un dict (clés absentes si non déterminables)."""
+    n = p.n
+    noms = p.noms_facteurs
+    tp = [str(v).lower() for v in p.cols.get("Type_point", [""] * n)]
+    centre = [("cent" in t or "center" in t) for t in tp]
+    d = {}
+    nc = sum(centre)
+    reste = [i for i in range(n) if not centre[i]]
+    comptes = {}
+    for i in reste:
+        cle = tuple(p.cols[f][i] for f in noms)
+        comptes[cle] = comptes.get(cle, 0) + 1
+    if comptes:
+        rep = min(comptes.values())
+        d["rep"] = rep
+        d["centres"] = nc // rep if rep and nc % rep == 0 else nc
+        niveaux = [len({p.cols[f][i] for i in reste}) for f in noms]
+        complet = 1
+        for k in niveaux:
+            complet *= k
+        d["complet"] = len(comptes) >= complet
+    if "Ordre_essai" in p.cols and "Ordre_standard" in p.cols:
+        d["aleatoire"] = list(p.cols["Ordre_essai"]) != list(p.cols["Ordre_standard"])
+    return d
+
+
+def importer_plan_csv(p, texte):
+    """Réintègre dans le plan p un plan exporté (CSV) puis complété : les lignes sont rattachées aux essais par l'ordre standard
+    (ou l'ordre d'exécution), la concordance des facteurs est contrôlée, et chaque colonne renseignée qui n'est ni une colonne du plan
+    ni un facteur devient (ou remplace) une réponse. Retourne (noms des réponses importées, remarques)."""
+    noms, rangees = lire_csv_brut(texte)
+    if len(set(n.lower() for n in noms if n)) != len([n for n in noms if n]):
+        raise ErreurDOE("Le fichier contient deux colonnes de même nom.")
+    if len(rangees) != p.n:
+        raise ErreurDOE(f"Le plan compte {p.n} essais, mais le fichier contient {len(rangees)} ligne(s) de données.")
+    bas = {n.lower(): j for j, n in enumerate(noms)}
+    remarques = []
+    cible = None
+    for cle, rempl in (("ordre_standard", "Ordre_standard"), ("ordre_essai", "Ordre_essai")):
+        if cle in bas and rempl in p.cols:
+            try:
+                cles = [int(float(r[bas[cle]].replace(",", "."))) for r in rangees]
+            except ValueError:
+                raise ErreurDOE(f"La colonne {rempl} du fichier contient une valeur non numérique.")
+            pos = {int(float(v)): i for i, v in enumerate(p.cols[rempl])}
+            if sorted(cles) != sorted(pos):
+                raise ErreurDOE(f"La colonne {rempl} du fichier ne correspond pas à celle du plan : le fichier vient d'un autre plan "
+                                "(générer le même plan, avec les mêmes facteurs et la même graine, avant d'importer).")
+            cible = [pos[c] for c in cles]
+            if rempl == "Ordre_standard" and "ordre_essai" in bas and "Ordre_essai" in p.cols:
+                try:
+                    if any(int(float(r[bas["ordre_essai"]].replace(",", "."))) != int(p.cols["Ordre_essai"][cible[k]]) for k, r in enumerate(rangees)):
+                        remarques.append("L'ordre d'exécution du fichier diffère de celui du plan : les lignes ont été rattachées par ordre standard.")
+                except ValueError:
+                    pass
+            break
+    if cible is None:
+        cible = list(range(p.n))
+        remarques.append("Pas de colonne d'ordre dans le fichier : les lignes ont été rattachées aux essais dans l'ordre d'exécution du plan.")
+    # concordance des facteurs
+    ecarts = []
+    for f in p.noms_facteurs:
+        if f.lower() in bas:
+            j = bas[f.lower()]
+            for k, r in enumerate(rangees):
+                if not _egal_plan(r[j], p.cols[f][cible[k]]):
+                    ecarts.append((k + 2, f, r[j], p.cols[f][cible[k]]))
+    if ecarts:
+        ex = " ; ".join(f"ligne {l} : {f} = {a} dans le fichier, {fmt_nombre(b) if isinstance(b, float) else b} dans le plan" for l, f, a, b in ecarts[:3])
+        raise ErreurDOE(f"Le fichier ne correspond pas au plan affiché ({len(ecarts)} écart(s) sur les facteurs) : {ex}. "
+                        "Régénérer le même plan (mêmes facteurs et même graine) ou saisir les réponses à la main.")
+    systeme = {c.lower() for c in SYSTEME}
+    facteurs = {f.lower() for f in p.noms_facteurs}
+    nouveaux = {}
+    for j, nom in enumerate(noms):
+        if not nom or nom.lower() in systeme or nom.lower() in facteurs:
+            continue
+        cellules = [r[j] for r in rangees]
+        if not any(c.strip() for c in cellules):
+            remarques.append(f"Colonne « {nom} » vide : ignorée.")
+            continue
+        existante = nom in p.reponses
+        vals = []
+        try:
+            for k, c in enumerate(cellules):
+                vals.append(convertir_reponse(c))
+        except ErreurDOE as e:
+            if existante:
+                raise ErreurDOE(f"Colonne « {nom} », ligne {k + 2} : {e}")
+            remarques.append(f"Colonne « {nom} » ignorée (valeurs non numériques, ligne {k + 2}).")
+            continue
+        nouveaux[nom] = vals
+    if not nouveaux:
+        raise ErreurDOE("Aucune colonne de réponse renseignée dans le fichier (colonne de mesures numériques, avec un nom, à côté des facteurs).")
+    for nom in nouveaux:
+        if nom not in p.reponses:
+            p.verifier_nom_reponse(nom)
+    for nom, vals in nouveaux.items():
+        if nom not in p.cols:
+            p.ajouter_reponse(nom)
+        col = p.cols[nom]
+        for k, i in enumerate(cible):
+            col[i] = vals[k]
+    return list(nouveaux), remarques
+
+
+# =============================================================================
 #  Résultats de R
 # =============================================================================
 def integrer_reponses(p, texte, ordre_standard):
     """Intègre dans le plan p des réponses collées (colonnes, nom en première ligne facultatif) ; retourne le nombre de colonnes."""
+    if ressemble_plan_exporte(p, texte):             # plan exporté puis complété : rattachement par ordre standard, facteurs contrôlés
+        noms, _ = importer_plan_csv(p, texte)
+        return len(noms)
     entete, vals = lire_tableau_texte(texte)
     if len(vals) != p.n:
         raise ErreurDOE(f"Le plan compte {p.n} essais, mais {len(vals)} ligne(s) de valeurs ont été fournies.")
@@ -443,6 +725,27 @@ class Resultat:
         if self.avertissements:
             parts.append("\n".join("Remarque : " + a for a in self.avertissements))
         return "\n\n".join(parts)
+
+    def tableaux_tableur(self):
+        """Tous les tableaux du résultat, séparés par des tabulations (collage dans Calc)."""
+        blocs = []
+        for nom, (cols, rows) in self.tables.items():
+            lib = nom in self.libres
+            blocs.append(libelle(nom) + "\n" + tableau_tsv(cols, rows, [str(c) if lib else libelle(c) for c in cols]))
+        return "\n\n".join(blocs)
+
+    def html(self):
+        """Résultat en HTML : titre, lignes, vrais tableaux, remarques (collage dans Writer)."""
+        esc = html.escape
+        out = []
+        if self.titre:
+            out.append(f"<h2>{esc(self.titre)}</h2>")
+        out += [f"<p>{esc(l)}</p>" if l.strip() else "" for l in self.lignes]
+        for nom, (cols, rows) in self.tables.items():
+            out.append(f"<h3>{esc(libelle(nom))}</h3>")
+            out.append(tableau_html(cols, rows, libre=nom in self.libres))
+        out += [f"<p><i>Remarque : {esc(a)}</i></p>" for a in self.avertissements]
+        return document_html("\n".join(out))
 
     def liberer(self):
         shutil.rmtree(self.dossier, ignore_errors=True)
@@ -840,6 +1143,9 @@ class ZoneResultat:
         barre = ttk.Frame(self.frame)
         barre.pack(fill="x", pady=(6, 2))
         ttk.Button(barre, text="Enregistrer le résultat…", command=self.enregistrer).pack(side="left")
+        ttk.Button(barre, text="Copier le texte", command=lambda: self.copier("texte")).pack(side="left", padx=(8, 0))
+        ttk.Button(barre, text="Copier pour Writer (tableaux)", command=lambda: self.copier("writer")).pack(side="left", padx=(8, 0))
+        ttk.Button(barre, text="Copier pour Calc (tableaux)", command=lambda: self.copier("calc")).pack(side="left", padx=(8, 0))
         ttk.Button(barre, text="Graphiques en plein écran…", command=self.agrandir).pack(side="left", padx=8)
         self.pan = ttk.PanedWindow(self.frame, orient="horizontal")
         self.pan.pack(fill="both", expand=True)
@@ -930,6 +1236,33 @@ class ZoneResultat:
         self._montrer_graphes(bool(res.figures))
         self.graphes.definir(res.figures)
 
+    def copier(self, mode):
+        """texte : texte à chasse fixe ; writer : titre, lignes et vrais tableaux (HTML) ; calc : tableaux séparés par des tabulations."""
+        from tkinter import messagebox
+        res = self.resultat
+        if res is None:
+            messagebox.showinfo(TITRE, "Aucun résultat à copier.")
+            return
+        racine = self.app.root
+        if mode == "calc":
+            contenu = res.tableaux_tableur()
+            if not contenu.strip():
+                messagebox.showinfo(TITRE, "Ce résultat ne contient aucun tableau.")
+                return
+            racine.clipboard_clear()
+            racine.clipboard_append(contenu + "\n")
+            racine.update()
+            self.app.statut("Tableaux copiés : Ctrl+V dans une feuille Calc.")
+        elif mode == "writer":
+            forme = copier_presse_papiers(racine, res.texte(), res.html())
+            self.app.statut("Résultat copié avec de vrais tableaux : Ctrl+V dans Writer." if forme == "html" else
+                            "Résultat copié en texte (pour de vrais tableaux dans Writer : sudo apt install xclip).")
+        else:
+            racine.clipboard_clear()
+            racine.clipboard_append(res.texte() + "\n")
+            racine.update()
+            self.app.statut("Résultat copié en texte : Ctrl+V pour le coller.")
+
     def enregistrer(self):
         from tkinter import messagebox
         if self.resultat is None:
@@ -961,7 +1294,8 @@ class DialogueCollage:
         ttk.Label(cadre, wraplength=560, justify="left",
                   text="Coller ici une colonne par réponse (un essai par ligne). Une première ligne de noms est facultative : "
                        "sans noms, les valeurs vont aux réponses du plan, dans l'ordre ; avec des noms, une réponse de même nom est remplacée "
-                       "et toute autre est créée.").pack(anchor="w")
+                       "et toute autre est créée. Un plan exporté puis complété (colonnes d'ordre et facteurs conservées) peut aussi être collé ou ouvert "
+                       "tel quel : les lignes sont rattachées aux essais par l'ordre standard.").pack(anchor="w")
         self.v_ordre = tk.StringVar(value="execution")
         ligne = ttk.Frame(cadre)
         ligne.pack(anchor="w", pady=6)
@@ -1518,12 +1852,17 @@ class Famille:
         ttk.Button(b1, text="Supprimer", command=self.supprimer_reponse).pack(side="left", padx=2)
         b2 = ttk.Frame(parent)
         b2.pack(fill="x", pady=4)
-        ttk.Button(b2, text="Saisir ou coller des réponses…", command=self.coller).pack(side="left")
-        ttk.Button(b2, text="Exporter le plan (CSV)…", command=self.exporter).pack(side="left", padx=6)
-        cb = ttk.Combobox(b2, textvariable=self.v_ordre, state="readonly", width=18, values=["Ordre d'exécution", "Ordre standard"])
+        ttk.Button(b2, text="Saisir / coller des réponses…", command=self.coller).pack(side="left")
+        ttk.Button(b2, text="Importer un plan complété…", command=self.importer).pack(side="left", padx=6)
+        ttk.Button(b2, text="Exporter (CSV)…", command=self.exporter).pack(side="left", padx=6)
+        b3 = ttk.Frame(parent)
+        b3.pack(fill="x", pady=(0, 4))
+        ttk.Button(b3, text="Copier pour Calc", command=lambda: self.copier_plan("calc")).pack(side="left")
+        ttk.Button(b3, text="Copier pour Writer", command=lambda: self.copier_plan("writer")).pack(side="left", padx=6)
+        cb = ttk.Combobox(b3, textvariable=self.v_ordre, state="readonly", width=16, values=["Ordre d'exécution", "Ordre standard"])
         cb.pack(side="left", padx=6)
         cb.bind("<<ComboboxSelected>>", lambda e: self.afficher_plan())
-        self.lbl_info = ttk.Label(b2, text="Aucun plan.", foreground="#555555")
+        self.lbl_info = ttk.Label(b3, text="Aucun plan.", foreground="#555555")
         self.lbl_info.pack(side="left", padx=6)
         pan = ttk.PanedWindow(parent, orient="vertical")
         pan.pack(fill="both", expand=True)
@@ -1572,7 +1911,7 @@ class Famille:
             a.column(c, width=max(70, min(220, 10 * larg)), anchor="center", stretch=False)
         for i in self._ordre_lignes():
             a.insert("", "end", iid=str(i), values=[fmt_nombre(p.cols[c][i], 6) if p.cols[c][i] is not None else "" for c in cols])
-        self.lbl_info.configure(text=f"{p.n} essais — double-clic sur une cellule ✎ pour saisir une réponse.")
+        self.lbl_info.configure(text=f"{p.n} essais — double-clic sur ✎ pour saisir")
         texte = [p.titre, "=" * len(p.titre), ""] + p.lignes
         for nom, t in p.tables.items():
             cl = list(t.keys())
@@ -1710,6 +2049,85 @@ class Famille:
         self.afficher_plan()
         self.maj_formulaires()
         self.app.statut(f"{ncol} colonne(s) de réponses enregistrée(s).")
+
+    def importer(self):
+        """Réintègre un plan exporté en CSV puis complété (réponses ajoutées dans une ou plusieurs colonnes)."""
+        from tkinter import filedialog, messagebox
+        if self.plan is None and self.cle in ("taguchi", "melange"):
+            messagebox.showinfo(TITRE, "Pour cette famille, générer d'abord le plan (mêmes facteurs et même graine que le fichier exporté).")
+            return
+        chemin = filedialog.askopenfilename(parent=self.app.root, title="Importer le plan complété",
+                                            filetypes=[("CSV et texte", "*.csv *.txt *.tsv"), ("Tous les fichiers", "*.*")])
+        if not chemin:
+            return
+        try:
+            brut = Path(chemin).read_bytes()
+            try:
+                texte = brut.decode("utf-8-sig")
+            except UnicodeDecodeError:
+                texte = brut.decode("latin-1")
+            reconstruit = self.plan is None
+            plan = self.plan
+            if reconstruit:
+                plan = plan_depuis_csv(self.cle, [v["nom"].get().strip() for v in self.lignes_fact], texte)
+            noms, remarques = importer_plan_csv(plan, texte)
+        except (ErreurDOE, OSError) as e:
+            messagebox.showerror(TITRE, str(e))
+            return
+        if reconstruit:
+            self.restaurer(plan)                      # aligne aussi le tableau « Facteurs » sur le fichier
+            self.v_rep.set("")
+            deduit = options_deduites(plan)
+            o = self.opt
+            if self.cle in ("criblage", "factoriel", "surface"):
+                if "rep" in deduit:
+                    o["rep"].set(str(deduit["rep"]))
+                if "centres" in deduit and self.cle != "surface":
+                    o["centres"].set(str(deduit["centres"]))
+                if "aleatoire" in deduit:
+                    o["alea"].set(bool(deduit["aleatoire"]))
+                if self.cle == "factoriel" and "complet" in deduit:
+                    o["type"].set("Plan complet" if deduit["complet"] else "Plan fractionnaire")
+                self._maj_fractions()
+                self.maj_formulaires()
+            lib = []
+            if deduit.get("rep"):
+                lib.append(f"{deduit['rep']} répétition(s)")
+            if "centres" in deduit and self.cle != "surface":
+                lib.append(f"{deduit['centres']} point(s) central(aux)")
+            if self.cle == "factoriel" and "complet" in deduit:
+                lib.append("plan complet" if deduit["complet"] else "plan fractionnaire (générateurs non retrouvés)")
+            if lib:
+                remarques.insert(0, "Options retrouvées dans le fichier : " + ", ".join(lib) + ".")
+            remarques.insert(0, "Plan reconstruit à partir du fichier (sans régénération). Les tableaux d'alias et les informations de construction "
+                                "d'origine ne sont pas disponibles ; l'analyse porte sur les valeurs du fichier.")
+        self.afficher_plan()
+        self.maj_formulaires()
+        self.app.statut(f"Plan importé : réponse(s) {', '.join(noms)}.")
+        if remarques:
+            messagebox.showinfo(TITRE, "Import terminé.\n\n" + "\n".join(remarques))
+
+    def copier_plan(self, mode):
+        from tkinter import messagebox
+        p = self.plan
+        if p is None:
+            messagebox.showinfo(TITRE, "Aucun plan à copier.")
+            return
+        cols = p.ordre_colonnes()
+        idx = self._ordre_lignes()
+        rows = [[p.cols[c][i] for c in cols] for i in idx]
+        racine = self.app.root
+        if mode == "calc":
+            racine.clipboard_clear()
+            racine.clipboard_append(tableau_tsv(cols, rows) + "\n")
+            racine.update()
+            self.app.statut("Plan copié : Ctrl+V dans une feuille Calc.")
+        else:
+            corps = f"<h2>{html.escape(p.titre)}</h2>\n" + tableau_html(cols, rows, entetes=cols, libre=True)
+            texte = table_texte(cols, rows, libre=True)
+            forme = copier_presse_papiers(racine, texte, document_html(corps))
+            self.app.statut("Plan copié avec un vrai tableau : Ctrl+V dans Writer." if forme == "html" else
+                            "Plan copié en texte (pour un vrai tableau dans Writer : sudo apt install xclip).")
 
     def exporter(self):
         from tkinter import messagebox
@@ -2141,10 +2559,13 @@ Démarche Générale :
 Chaque famille de plans suit les mêmes étapes, dans les sous-onglets :
   1. Plan : définir les facteurs, choisir les options, générer la matrice d'essais, puis saisir les réponses mesurées
      (double-clic dans une cellule marquée ✎, ou « Saisir ou coller des réponses… »).
+     Un plan exporté en CSV puis complété dans un tableur se réintègre par « Importer un plan complété… » (rattachement par ordre standard ;
+     le plan doit d'abord être régénéré avec les mêmes facteurs et la même valeur d'initialisation).
   2. Analyse : choisir la réponse et le modèle ; le programme fournit l'ANOVA, les effets, les graphiques,
      les équations et le diagnostic des résidus.
   3. Graphiques du modèle (factoriel, surface, mélange) : lignes de niveau, surface 3D ou diagramme ternaire.
   4. Prévision et optimisation : prévision avec intervalles, puis recherche des réglages optimaux.
+Chaque résultat se copie vers Writer (vrais tableaux) ou Calc (cellules séparées) par les boutons « Copier… » placés au-dessus.
 
 Familles :
   Criblage : repérer les facteurs influents avec un minimum d'essais (Plackett-Burman ou fractions à 2 niveaux).
