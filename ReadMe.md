@@ -1,6 +1,6 @@
 # DOE — Plans d'expériences
 
-Application de bureau (Python / Tkinter) pour **construire et analyser des plans d'expériences**. L'interface est en Python ; tous les calculs statistiques et les graphiques sont réalisés par **R** (R de base + `jsonlite`, aucun autre package).
+Application de bureau (Python / Tkinter, Raspberry Pi OS / Linux et Windows) pour **construire et analyser des plans d'expériences**. L'interface est en Python ; tous les calculs statistiques et les graphiques sont réalisés par **R** (R de base + `jsonlite`, aucun autre package).
 
 ## Fonctions
 
@@ -15,22 +15,64 @@ Application de bureau (Python / Tkinter) pour **construire et analyser des plans
 Chaque famille suit les mêmes sous-onglets :
 
 1. **Plan** : définition des facteurs, options, génération de la matrice d'essais (ordre aléatoire reproductible), saisie des réponses dans le tableau, collage depuis un tableur, export CSV.
-   - **Importer un plan complété** : exporter le plan en CSV, ajouter une ou plusieurs colonnes de réponses dans un tableur (une colonne avec un nom par réponse), puis « Importer un plan complété… » (ou coller le tableau entier dans « Saisir / coller des réponses… »). Les lignes sont rattachées aux essais par l'ordre standard (le fichier peut avoir été trié ou remis dans un autre ordre), les colonnes du plan (ordres, type de point, facteurs) sont reconnues et vérifiées, et le programme refuse un fichier qui ne correspond pas au plan affiché (autres facteurs, autre graine). Si un plan est déjà affiché, le fichier est contrôlé par rapport à lui. Sinon (programme relancé, plan non régénéré), le plan est reconstruit à partir du fichier : les facteurs sont reconnus dans le fichier (colonnes placées après les colonnes du plan et avant les réponses, à peu de valeurs différentes) ou pris dans le tableau « Facteurs » si ses noms figurent dans le fichier, et ce tableau est aligné sur le fichier (criblage, factoriel et surface ; pour Taguchi et mélange, régénérer d'abord le plan). Les options sont aussi retrouvées (répétitions, points centraux, plan complet ou fractionnaire, ordre aléatoire) ; les générateurs d'une fraction ne le sont pas. Un plan reconstruit n'a pas les informations de construction d'origine (alias, générateurs). Séparateurs reconnus : point-virgule, tabulation, virgule ; virgule ou point décimal.
+   - **Table des plans** (criblage et factoriel, bouton « Table des plans… ») : tableau nombre de facteurs × nombre d'essais, coloré selon la résolution — rouge (III : effets principaux confondus avec des interactions), orange (IV : interactions confondues entre elles), vert (V et plus, ou plan complet : pas de confusion gênante). Un clic sur une case affiche la relation de définition et les alias (jusqu'à l'ordre 3) des effets principaux et des interactions à 2 facteurs ; « Utiliser ce plan » (ou double-clic) reporte dans le formulaire le nombre de facteurs, le type et les générateurs. La table est la même en criblage et en factoriel ; en criblage, un plan complet renvoie vers l'onglet Factoriel.
+   - **Importer un plan complété** : exporter le plan en CSV, ajouter une ou plusieurs colonnes de réponses dans un tableur (une colonne avec un nom par réponse), puis « Importer un plan complété… » (ou coller le tableau entier dans « Saisir / coller des réponses… »). Les lignes sont rattachées aux essais par l'ordre standard (le fichier peut avoir été trié ou remis dans un autre ordre), les colonnes du plan (ordres, type de point, facteurs) sont reconnues et vérifiées, et le programme refuse un fichier qui ne correspond pas au plan affiché (autres facteurs, autre graine). Si un plan est déjà affiché, le fichier est contrôlé par rapport à lui. Sinon (programme relancé, plan non régénéré), le plan est reconstruit à partir du fichier : les facteurs sont reconnus dans le fichier (colonnes placées après les colonnes du plan et avant les réponses, à peu de valeurs différentes) ou pris dans le tableau « Facteurs » si ses noms figurent dans le fichier, et ce tableau est aligné sur le fichier (criblage, factoriel et surface ; pour Taguchi et mélange, régénérer d'abord le plan). Les options sont aussi retrouvées (répétitions, points centraux, plan complet ou fractionnaire, ordre aléatoire, blocs) ; les générateurs d'une fraction ne le sont pas. Un plan reconstruit n'a pas les informations de construction d'origine (alias, générateurs). Séparateurs reconnus : point-virgule, tabulation, virgule ; virgule ou point décimal.
 2. **Analyse** : ANOVA, effets, coefficients, équations (unités codées et réelles), R² / R² ajusté / R² prévu, observations inhabituelles, normalité des résidus, graphiques (Pareto, Daniel, effets principaux, interactions, cube, résidus).
 3. **Graphiques du modèle** (factoriel, surface, mélange).
 4. **Prévision et optimisation** : valeurs prévues avec intervalles de confiance et de prévision ; optimisation multi-réponses par fonction de désirabilité (Derringer et Suich).
 
-**Copie vers Writer et Calc** : chaque fenêtre de résultats (analyse, graphiques du modèle, prévision, optimisation) a trois boutons : « Copier le texte » (texte à chasse fixe), « Copier pour Writer (tableaux) » (titre, lignes et vrais tableaux ; nécessite `xclip`, ou `wl-copy` sous Wayland, sinon le texte est copié) et « Copier pour Calc (tableaux) » (tableaux séparés par des tabulations, nombres à pleine précision avec virgule décimale, un titre avant chaque tableau). Le tableau du plan se copie de la même façon (« Copier pour Calc » / « Copier pour Writer »).
+**Copie vers Writer et Calc** : chaque fenêtre de résultats (analyse, graphiques du modèle, prévision, optimisation) a trois boutons : « Copier le texte » (texte à chasse fixe), « Copier pour Writer (tableaux) » (titre, lignes et vrais tableaux ; nécessite `xclip`, ou `wl-copy` sous Wayland, sinon le texte est copié) et « Copier pour Calc (tableaux) » (tableaux séparés par des tabulations, nombres à pleine précision avec virgule décimale, un titre avant chaque tableau). Chaque graphique se copie aussi comme image (bouton « Copier le graphique », Ctrl+V dans Writer ou Word ; `xclip` ou `wl-clipboard` sous Linux, PowerShell sous Windows). Le tableau du plan se copie de la même façon (« Copier pour Calc » / « Copier pour Writer »).
 
-L'onglet **Rapport** rassemble les résultats calculés : on choisit ceux à inclure et on exporte une page HTML autonome (plans, textes et graphiques). Le **projet** complet (plans, réponses, résultats) s'enregistre dans un fichier `.doeproj` que l'on peut rouvrir.
+L'onglet **Rapport** rassemble les résultats calculés : on saisit le titre, l'auteur et les **conclusions et commentaires**, on choisit les résultats à inclure et on exporte un rapport PDF (conclusions, plans, tableaux, textes et graphiques). Titre, auteur et conclusions sont conservés dans le projet. Le **projet** complet (plans, réponses, résultats) s'enregistre dans un fichier `.proj` que l'on peut rouvrir (les anciens fichiers `.doeproj` restent lisibles).
 
 ## Installation
 
 ```bash
-sudo apt install -y r-base r-cran-jsonlite python3-tk python3-pil.imagetk xclip
+sudo apt install -y r-base r-cran-jsonlite python3-tk python3-pil.imagetk python3-reportlab xclip
 ```
 
-`python3-pil.imagetk` est facultatif (affichage optimisé des graphiques) ; `xclip` (`wl-clipboard` sous Wayland) l'est aussi : il permet de coller de vrais tableaux dans Writer.
+Sous Linux, `python3-reportlab` est nécessaire à l'export du rapport PDF ; `python3-pil.imagetk` est facultatif (affichage optimisé des graphiques) ; `xclip` (`wl-clipboard` sous Wayland) l'est aussi : il permet de coller de vrais tableaux dans Writer.
+
+### Windows
+
+1. Installer Python 3.11 ou plus (avec Tcl/Tk : cocher « tcl/tk and IDLE ») et R 4.2 ou plus (cran.r-project.org), puis, dans R, le package `jsonlite` : `install.packages("jsonlite")`.
+2. Dans une invite de commandes : `pip install pillow reportlab`.
+3. Copier `doe.py`, les cinq fichiers R et le dossier `icons` dans un même dossier, puis lancer `py doe.py`.
+
+`Rscript.exe` est cherché dans cet ordre : un dossier `R-portable` (ou `R`) placé à côté du programme, le `PATH`, puis les installations usuelles (`C:\Program Files\R`, `%LOCALAPPDATA%\Programs\R` ; la version la plus récente est retenue). Le rapport PDF utilise Arial et Consolas ; « Copier pour Writer » (et Word) transmet de vrais tableaux sans outil supplémentaire. Le programme peut aussi être figé en exécutable (PyInstaller) : les fichiers R, `icons` et `R-portable` se placent alors à côté de l'exécutable.
+
+### Clé USB autonome (PC Windows sans droits administrateur)
+
+Contenu du dossier à copier sur la clé (ou sur n'importe quel dossier accessible en écriture) :
+
+```
+DOE\
+  DOE.exe                  programme figé par PyInstaller (avec son dossier _internal si construit en « onedir »)
+  cli_doe.R, plans_doe.R, moteur_doe.R, taguchi_doe.R, graphiques_doe.R
+  icons\DOE.png
+  R-portable\             copie complète d'un dossier R (bin\Rscript.exe, library\base, library\jsonlite…)
+  ReadMe.md
+```
+
+- **Aucune installation, aucune clé de registre** : le programme trouve `R-portable\bin\Rscript.exe` à côté de lui. Les fichiers temporaires vont dans `%TEMP%` et les projets, rapports et plans s'enregistrent là où l'on choisit (dossier personnel par défaut).
+- **Construire le programme** (une fois, sur un PC où Python est installé) : `pip install pyinstaller pillow reportlab`, puis `py -m PyInstaller --noconsole --onedir --name DOE doe.py`. Copier ensuite `dist\DOE` sur la clé, puis y ajouter les cinq fichiers R, `icons` et `R-portable`.
+- **Préparer `R-portable`** : installer R pour l'utilisateur courant (le dossier d'installation peut être choisi librement, sans droits administrateur), installer `jsonlite` (`install.packages("jsonlite")`), puis copier tout le dossier R sous le nom `R-portable` (environ 300 à 500 Mo). Seuls R de base et `jsonlite` sont nécessaires, pas Rtools.
+- **Vérifier** : lancer `DOE.exe` depuis la clé sur un PC sans R installé ; l'écran de démarrage doit alors afficher « R prêt ».
+- **Limites** : une stratégie de sécurité de l'entreprise (liste blanche d'applications) peut interdire l'exécution depuis une clé USB ; la copie d'image vers Word utilise PowerShell, présent par défaut sous Windows.
+
+### Mettre à jour DOE.exe après une modification de `doe.py`
+
+Seul `doe.py` est figé dans `DOE.exe` : les fichiers R, `icons` et `R-portable` ne changent pas. Reconstruire dans un dossier temporaire, puis remplacer uniquement `DOE.exe` et `_internal` (une reconstruction directe dans `dist\DOE` effacerait `R-portable`, les fichiers R et `icons`).
+
+```
+cd C:\BrunetJF\DOE
+py -m PyInstaller --noconsole --onedir --name DOE --noconfirm --distpath nouveau doe.py
+Copy-Item nouveau\DOE\DOE.exe dist\DOE\ -Force
+Copy-Item nouveau\DOE\_internal dist\DOE\ -Recurse -Force
+Remove-Item nouveau, build -Recurse -Force
+```
+
+Fermer `DOE.exe` avant de copier. Après tout changement d'un fichier R, le recopier aussi dans `dist\DOE`. Pour la clé USB : remplacer son dossier `DOE` par le contenu de `dist\DOE`.
 
 ## Lancement
 
@@ -59,8 +101,11 @@ Les cinq fichiers R doivent rester dans le même dossier que `doe.py`.
 - **Nombres** : la virgule et le point sont acceptés comme séparateur décimal.
 - **Facteurs** : niveaux numériques (bas / haut) ou, pour les plans de criblage et factoriels, deux niveaux qualitatifs. Dans un plan de Taguchi, les niveaux d'un facteur sont séparés par des points-virgules. Dans un plan de mélange, on saisit les bornes de chaque composant (entre 0 et 1) ; si des bornes supérieures contraignent le domaine, choisir le plan à sommets extrêmes.
 - **Réponses** : double-clic sur une cellule marquée ✎ du tableau, ou « Saisir ou coller des réponses… » (une colonne par réponse, ordre d'exécution ou ordre standard). Plusieurs réponses peuvent être ajoutées, renommées ou supprimées.
-- **Risque α** : réglé en haut de la fenêtre, il s'applique aux tests et aux intervalles.
-- **Réduction du modèle** : élimination descendante des termes non significatifs, en respectant la hiérarchie des termes.
+- **Graine** (champ facultatif du plan) : nombre entier qui initialise le tirage au hasard de l'ordre d'exécution. Avec la même graine, les mêmes facteurs et les mêmes options, on retrouve exactement le même plan dans le même ordre ; c'est ce qui permet de régénérer un plan identique (par exemple avant d'importer un plan exporté puis complété). Sans graine, un ordre différent est tiré à chaque génération. La valeur n'a pas d'importance en elle-même : il suffit de la noter.
+- **Coller des réponses** : en plus de la fenêtre « Saisir / coller des réponses… » (bouton « Coller » et clic droit), des valeurs copiées depuis un tableur se collent directement dans le tableau : clic droit sur une cellule de réponse puis « Coller à partir de cette cellule » (une colonne ou un bloc de cellules ; les colonnes suivantes vont aux réponses suivantes), ou Ctrl+V après avoir sélectionné une ligne et choisi la réponse dans la liste « Réponse ». Le collage est refusé, sans rien modifier, si une valeur n'est pas un nombre ou s'il y a plus de valeurs que d'essais.
+- **Blocs** (criblage fractionnaire et factoriel) : le champ « Blocs » (1 = sans blocs) répartit les essais en blocs. Un bloc n'est pas un facteur : c'est une source de variation isolée dans l'analyse. La colonne « Bloc » est ajoutée au plan, au CSV exporté et à l'import ; les essais d'un bloc sont exécutés ensemble, avec un ordre aléatoire à l'intérieur de chaque bloc ; les points centraux sont répartis entre les blocs. Si le nombre de blocs divise le nombre de répétitions, chaque bloc contient une ou plusieurs répétitions complètes (par exemple 2 répétitions en 2 blocs : une répétition par bloc, rien n'est confondu). Si le nombre de blocs est un multiple du nombre de répétitions (par exemple 1 répétition en 2 ou 4 blocs), chaque répétition est découpée en blocs (puissance de 2) en confondant les blocs avec des interactions d'ordre élevé, rappelées dans la description du plan. Dans l'analyse, le bloc figure dans le modèle et l'ANOVA, est toujours conservé lors de la réduction, mais n'apparaît ni dans le Pareto ni dans les graphiques d'effets ; l'équation est donnée en moyenne sur les blocs puis bloc par bloc. Non disponible pour Plackett-Burman, Taguchi, surface et mélange ; un nombre de blocs incompatible avec les répétitions, ou trop élevé pour le plan, est refusé.
+- **Risque α** : réglé une seule fois, en haut de la fenêtre ; il s'applique aux tests, aux intervalles et au seuil de la réduction du modèle.
+- **Réduction du modèle** : case à cocher de l'onglet « Analyse » (criblage, factoriel, surface, mélange) ; élimination descendante des termes dont la p-value dépasse le risque α global, en respectant la hiérarchie des termes. Les blocs sont toujours conservés.
 - **Plans sans degré de liberté pour l'erreur** : les effets sont alors évalués par la méthode de Lenth, et les intervalles ne sont pas calculables ; le programme le signale.
 - **Optimisation** : pour chaque réponse, choisir le but (maximiser, minimiser, atteindre une cible) et, si besoin, les limites et l'importance. Le bouton « Utiliser l'optimum » reporte les réglages trouvés dans l'onglet de prévision.
 
@@ -92,5 +137,6 @@ Les plans restent en mémoire du bot, le temps de la conversation.
 
 ## Dépannage
 
+- Windows : si « R est introuvable » s'affiche alors que R est installé, ajouter son dossier `bin` au `PATH` ou placer un dossier `R-portable` à côté du programme.
 - « R est introuvable » ou « jsonlite absent » : relancer la commande d'installation ci-dessus.
 - Les graphiques n'apparaissent pas : vérifier que R dispose du périphérique `cairo` (inclus dans `r-base` standard).

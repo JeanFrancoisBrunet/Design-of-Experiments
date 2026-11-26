@@ -43,7 +43,12 @@ charger_contexte <- function(dossier, par) {
     plan[[noms[j]]] <- suppressWarnings(as.numeric(plan[[noms[j]]]))
   }
   for (r in reps) if (r %in% names(plan)) plan[[r]] <- suppressWarnings(as.numeric(plan[[r]]))
-  ctx <- list(plan = plan, fac = fac, noms = noms, k = length(noms), famille = famille, reps = reps, meta = meta,
+  blocs <- NULL
+  if ("Bloc" %in% names(plan) && famille %in% c("criblage", "factoriel")) {
+    b <- as.character(plan[["Bloc"]])
+    if (!any(is.na(b)) && length(unique(b)) > 1) blocs <- b
+  }
+  ctx <- list(plan = plan, fac = fac, noms = noms, k = length(noms), famille = famille, reps = reps, meta = meta, blocs = blocs,
               ech = as.numeric(par$echelle %||% 1), alpha = as.numeric(par$alpha_test %||% 0.05), dossier = dossier)
   if (famille == "melange") {
     ctx$L <- vapply(fac, function(f) as.numeric(f$bas %||% 0), 1)
@@ -122,12 +127,23 @@ generer_termes <- function(ctx, modele, courbure = FALSE) {
   termes
 }
 
+# Termes de bloc (codage par effets : somme des effets des blocs nulle) ; placés en tête pour être estimés avant les interactions
+termes_blocs <- function(ctx) {
+  if (is.null(ctx$blocs)) return(list())
+  niv <- sort(unique(ctx$blocs)); niv <- niv[order(suppressWarnings(as.numeric(niv)), niv)]
+  ref <- niv[length(niv)]
+  lapply(niv[-length(niv)], function(v) list(expo = integer(ctx$k), label = sprintf("Bloc %s", v), groupe = "Blocs", fn = NULL, special = "bloc", niveau = v, ref = ref))
+}
+
+est_hors_effet <- function(t) !is.null(t$special) && t$special %in% c("courbure", "bloc")
+
 matrice_termes <- function(termes, X, intercept = TRUE) {
   n <- nrow(X)
   M <- matrix(0, n, length(termes))
   for (i in seq_along(termes)) {
     t <- termes[[i]]
-    M[, i] <- if (identical(t$special, "courbure")) as.numeric(rowSums(abs(X)) < 1e-9)
+    M[, i] <- if (identical(t$special, "bloc")) { b <- attr(X, "bloc"); if (is.null(b)) rep(0, n) else as.numeric(b == t$niveau) - as.numeric(b == t$ref) }
+              else if (identical(t$special, "courbure")) as.numeric(rowSums(abs(X)) < 1e-9)
               else if (!is.null(t$fn)) t$fn(X)
               else { idx <- which(t$expo > 0); if (!length(idx)) rep(1, n) else apply(X[, idx, drop = FALSE]^matrix(t$expo[idx], n, length(idx), byrow = TRUE), 1, prod) }
   }
@@ -139,10 +155,11 @@ matrice_termes <- function(termes, X, intercept = TRUE) {
 est_requis <- function(termes, i, retenus, famille) {
   t <- termes[[i]]
   if (famille == "melange") return(identical(t$groupe, "Mélange linéaire"))
+  if (identical(t$special, "bloc")) return(TRUE)          # les blocs sont toujours conservés
   if (identical(t$special, "courbure")) return(FALSE)
   for (j in setdiff(retenus, i)) {
     u <- termes[[j]]
-    if (identical(u$special, "courbure")) next
+    if (!is.null(u$special)) next
     if (all(u$expo >= t$expo) && any(u$expo > t$expo)) return(TRUE)
   }
   FALSE
@@ -237,7 +254,7 @@ reduire_modele <- function(ctx, termes, X, y, alpha_out, intercept = TRUE) {
       if (ctx$famille %in% c("criblage", "factoriel")) {
         off <- if (intercept) 1L else 0L
         ef <- 2 * mod$coef[(off + 1):mod$p]
-        est_court <- vapply(courant, function(t) identical(t$special, "courbure"), TRUE)
+        est_court <- vapply(courant, est_hors_effet, TRUE)
         idx_nc <- which(!est_court)
         L <- lenth(ef[idx_nc], alpha_out)
         sig <- rep(FALSE, length(courant)); sig[idx_nc] <- abs(ef[idx_nc]) > L$me
@@ -249,6 +266,7 @@ reduire_modele <- function(ctx, termes, X, y, alpha_out, intercept = TRUE) {
           garder <- sort(c(garder, ajout))
         }
         for (j in setdiff(seq_along(courant), garder)) etapes[[length(etapes) + 1]] <- list(terme = courant[[j]]$label, p = pv[j])
+        garder <- sort(unique(c(garder, which(vapply(courant, function(t) identical(t$special, "bloc"), TRUE)))))
         courant <- courant[garder]
         note <- "Aucun degré de liberté pour l'erreur : les termes ont été retenus d'après la marge d'erreur de Lenth."
       } else note <- "Aucun degré de liberté pour l'erreur : le modèle ne peut pas être réduit."
@@ -275,9 +293,10 @@ preparer_modele <- function(ctx, reponse, modele, reduire, alpha_out, courbure_a
   X <- coder_matrice(ctx, ctx$plan)
   ok <- !is.na(y)
   if (any(is.na(X[ok, ]))) stop("Valeurs de facteurs manquantes ou invalides dans le plan.", call. = FALSE)
+  if (!is.null(ctx$blocs)) attr(X, "bloc") <- ctx$blocs
   courbure <- courbure_auto && ctx$famille %in% c("criblage", "factoriel") && any(rowSums(abs(X)) < 1e-9 & ok) && any(rowSums(abs(X)) > 1e-9 & ok) &&
     !any(vapply(ctx$fac, function(f) identical(f$type, "cat"), TRUE))
-  termes <- generer_termes(ctx, modele, courbure)
+  termes <- c(termes_blocs(ctx), generer_termes(ctx, modele, courbure))
   intercept <- ctx$famille != "melange"
   red <- NULL
   complet <- ajuster(termes, X, y, intercept)
@@ -308,12 +327,18 @@ equation_texte <- function(reponse, coefs, labels, intercept = TRUE, d = 4) {
 equation_reelle <- function(ctx, B) {
   mod <- B$mod
   if (any(vapply(ctx$fac, function(f) identical(f$type, "cat"), TRUE))) return(NULL)
-  if (any(vapply(mod$termes, function(t) !is.null(t$fn) || identical(t$special, "courbure"), TRUE))) return(NULL)
+  ib <- which(vapply(mod$termes, function(t) identical(t$special, "bloc"), TRUE))
+  termes <- mod$termes; fitted <- mod$fitted
+  if (length(ib)) {      # équation moyenne sur les blocs : on retire la contribution des blocs
+    off <- if (mod$intercept) 1L else 0L
+    fitted <- fitted - as.vector(mod$M[, off + ib, drop = FALSE] %*% mod$coef[off + ib]); termes <- termes[-ib]
+  }
+  if (any(vapply(termes, function(t) !is.null(t$fn) || !is.null(t$special), TRUE))) return(NULL)
   d <- decoder_reel(ctx, B$X[B$mod$ok, , drop = FALSE])
   Xr <- as.matrix(d); colnames(Xr) <- ctx$noms
-  Mr <- matrice_termes(mod$termes, Xr, mod$intercept)
-  fit <- ols(Mr, mod$fitted)
-  if (any(!is.finite(fit$coef)) || sqrt(fit$rss / max(1, length(mod$fitted))) > 1e-6 * (1 + sd(mod$fitted))) return(NULL)
+  Mr <- matrice_termes(termes, Xr, mod$intercept)
+  fit <- ols(Mr, fitted)
+  if (any(!is.finite(fit$coef)) || sqrt(fit$rss / max(1, length(fitted))) > 1e-6 * (1 + sd(fitted))) return(NULL)
   fit$coef
 }
 
@@ -386,7 +411,7 @@ tableau_coefficients <- function(ctx, mod, deux_niveaux) {
   idx <- seq_len(mod$p)
   noms <- c(if (mod$intercept) "Constante", labels)
   coef <- mod$coef
-  effet <- if (deux_niveaux) c(if (mod$intercept) NA, ifelse(vapply(mod$termes, function(t) identical(t$special, "courbure"), TRUE), NA, 2 * coef[(off + 1):mod$p])) else NULL
+  effet <- if (deux_niveaux) c(if (mod$intercept) NA, ifelse(vapply(mod$termes, est_hors_effet, TRUE), NA, 2 * coef[(off + 1):mod$p])) else NULL
   vif <- rep(NA_real_, mod$p)
   nt <- mod$p - off
   if (nt >= 2 && ctx$famille != "melange") {
@@ -430,6 +455,7 @@ analyser_modele <- function(ctx, par) {
                cubique_special = "cubique spécial de Scheffé", cubique = "cubique complet de Scheffé")
   lignes <- c(lignes, sprintf("Modèle demandé : %s%s.", mdl_txt[[modele]], if (reduire) sprintf(" — réduit pas à pas (retrait des termes dont la p-value dépasse %s)", fr(alpha_out, 3)) else ""))
   if (ctx$famille == "melange") lignes <- c(lignes, if (ctx$pseudo) "Proportions codées en pseudo-composants (bornes inférieures retranchées) ; modèle de Scheffé sans constante." else "Proportions réelles ; modèle de Scheffé sans constante.")
+  if (!is.null(ctx$blocs)) lignes <- c(lignes, sprintf("Blocs : %d — les blocs sont une source de variation prise en compte dans le modèle (ce ne sont pas des facteurs) ; les interactions éventuellement confondues avec les blocs ne sont pas estimables.", length(unique(ctx$blocs))))
   if (length(mod$perdus)) avert <- c(avert, sprintf("Termes non estimables (confondus avec d'autres termes du modèle) : %s.", paste(vapply(mod$perdus, function(t) t$label, ""), collapse = ", ")))
   if (ctx$famille == "factoriel" && !is.null(ctx$meta$resolution) && !(ctx$meta$resolution %in% c("complet"))) avert <- c(avert, "Plan fractionnaire : les effets estimés sont confondus avec leurs alias (voir la structure des alias du plan).")
   if (ctx$famille == "criblage") avert <- c(avert, "Plan de criblage : à utiliser pour retenir les facteurs influents ; les interactions éventuelles sont confondues avec les effets principaux.")
@@ -441,7 +467,7 @@ analyser_modele <- function(ctx, par) {
   # -- Lenth si pas de degré de liberté
   lth <- NULL
   if (deux && mod$df <= 0) {
-    est_c <- vapply(mod$termes, function(t) identical(t$special, "courbure"), TRUE)
+    est_c <- vapply(mod$termes, est_hors_effet, TRUE)
     ef <- 2 * mod$coef[(off + 1):mod$p]
     lth <- lenth(ef[!est_c], alpha)
     sig <- abs(ef[!est_c]) > lth$me
@@ -451,7 +477,7 @@ analyser_modele <- function(ctx, par) {
     signif_labels <- lab_l[sig]
   } else if (mod$df > 0) {
     p <- mod$pval[(off + 1):mod$p]
-    signif_labels <- labels[!is.na(p) & p < alpha]
+    signif_labels <- labels[!is.na(p) & p < alpha & !vapply(mod$termes, function(t) identical(t$special, "bloc"), TRUE)]
   } else signif_labels <- character(0)
 
   tables[["Coefficients"]] <- tableau_coefficients(ctx, mod, deux)
@@ -477,10 +503,19 @@ analyser_modele <- function(ctx, par) {
   if (mod$df > 0 && mod$df < 3) avert <- c(avert, "Très peu de degrés de liberté pour l'erreur : les tests ont une puissance faible ; ajouter des répétitions ou des points centraux.")
 
   # -- équations
-  eq <- equation_texte(reponse, mod$coef, labels, mod$intercept)
-  lignes <- c(lignes, "", "Équation de régression en unités codées :", paste0("  ", eq))
+  ib <- which(vapply(mod$termes, function(t) identical(t$special, "bloc"), TRUE))
+  keep <- setdiff(seq_along(labels), ib)
+  cf <- mod$coef[c(if (mod$intercept) 1L, off + keep)]
+  eq <- equation_texte(reponse, cf, labels[keep], mod$intercept)
+  lignes <- c(lignes, "", if (length(ib)) "Équation de régression en unités codées (moyenne des blocs) :" else "Équation de régression en unités codées :", paste0("  ", eq))
+  if (length(ib) && length(ib) == length(unique(ctx$blocs)) - 1L && mod$intercept) {
+    ef_b <- mod$coef[off + ib]
+    niv_b <- c(vapply(mod$termes[ib], function(t) t$niveau, ""), mod$termes[[ib[1]]]$ref)
+    ef_b <- c(ef_b, -sum(ef_b))
+    for (j in seq_along(niv_b)) { cj <- cf; cj[1] <- cj[1] + ef_b[j]; lignes <- c(lignes, sprintf("  Bloc %s : %s", niv_b[j], equation_texte(reponse, cj, labels[keep], TRUE))) }
+  }
   er <- equation_reelle(ctx, B)
-  if (!is.null(er)) { lignes <- c(lignes, "Équation de régression en unités réelles :", paste0("  ", equation_texte(reponse, er, labels, mod$intercept, 5))) }
+  if (!is.null(er)) { lignes <- c(lignes, if (length(ib)) "Équation de régression en unités réelles (moyenne des blocs) :" else "Équation de régression en unités réelles :", paste0("  ", equation_texte(reponse, er, labels[keep], mod$intercept, 5))) }
   if (ctx$famille != "melange") lignes <- c(lignes, "(unités codées : −1 au niveau bas, +1 au niveau haut, 0 au centre du domaine)")
 
   # -- observations inhabituelles
@@ -518,9 +553,10 @@ analyser_modele <- function(ctx, par) {
     } else if (mod$df > 0) {
       tcrit <- stats::qt(1 - alpha / 2, mod$df)
       ef_t <- abs(mod$tval[(off + 1):mod$p])
-      figures <- c(figures, fig_pareto(ctx$dossier, "01_pareto.png", labels, ef_t, tcrit, "Diagramme de Pareto des effets standardisés", "|t| de l'effet", ech,
+      pas_bloc <- !vapply(mod$termes, function(t) identical(t$special, "bloc"), TRUE)       # les blocs ne sont pas des facteurs : absents du Pareto
+      figures <- c(figures, fig_pareto(ctx$dossier, "01_pareto.png", labels[pas_bloc], ef_t[pas_bloc], tcrit, "Diagramme de Pareto des effets standardisés", "|t| de l'effet", ech,
                                         ligne_lib = sprintf("t critique = %s (α = %s)", fr(tcrit), fr(alpha, 3))))
-      est_c <- vapply(mod$termes, function(t) identical(t$special, "courbure"), TRUE)
+      est_c <- vapply(mod$termes, est_hors_effet, TRUE)
       ef <- 2 * mod$coef[(off + 1):mod$p]
       figures <- c(figures, fig_daniel(ctx$dossier, "02_daniel.png", labels[!est_c], ef[!est_c], abs(mod$tval[(off + 1):mod$p])[!est_c] > tcrit, ech))
     }
@@ -789,7 +825,9 @@ surfaces_doe <- function(ctx, par) {
     if (type %in% c("surface", "les_deux")) figures <- c(figures, fig_surface3d(ctx, B, ix, iy, base, "02_surface.png", par$reponse))
     if (ctx$k > 2) {
       autres <- setdiff(seq_len(ctx$k), c(ix, iy))
-      lignes <- c(lignes, sprintf("Facteurs maintenus constants : %s.", paste(sprintf("%s = %s", ctx$noms[autres], fr(unlist(decoder_reel(ctx, matrix(base, 1, dimnames = list(NULL, ctx$noms)))[autres]), 5)), collapse = " ; ")))
+      reel <- decoder_reel(ctx, matrix(base, 1, dimnames = list(NULL, ctx$noms)))
+      vals <- vapply(autres, function(j) { v <- reel[[ctx$noms[j]]]; if (is.character(v)) v else fr(v, 5) }, "")     # facteur qualitatif : son niveau, tel quel
+      lignes <- c(lignes, sprintf("Facteurs maintenus constants : %s.", paste(sprintf("%s = %s", ctx$noms[autres], vals), collapse = " ; ")))
     }
   }
   list(titre = sprintf("Représentation du modèle — %s", par$reponse), lignes = c(sprintf("Réponse : %s.", par$reponse), lignes), tables = list(), figures = figures, avertissements = avert, conclusion = "", tables_libres = list())

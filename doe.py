@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 # =============================================================================
-#  DOE — Plans d'expériences — Raspberry Pi 5
+#  DOE — Plans d'expériences — Raspberry Pi 5 et Windows
 #  Application de bureau (Tkinter). Les calculs sont délégués à R (cli_doe.R).
 #   1. Plan de criblage (Plackett-Burman, fractions) : repérer les facteurs influents
 #   2. Plans factoriels complets et fractionnaires : matrice, analyse, graphiques, interactions,
@@ -11,8 +11,10 @@
 #   5. Plans de mélange (réseau simplexe, centroïde, sommets extrêmes)
 #
 #  Dépendances : Python 3 + Tkinter (python3-tk) ; R + jsonlite (r-base, r-cran-jsonlite)
+#                reportlab (rapport PDF)  sudo apt install -y python3-reportlab
 #                Pillow (facultatif, affichage des graphiques)
-#  Lancement   : python3 doe.py
+#  Windows     : Python 3.11+ (avec Tcl/Tk), R >= 4.2 (ou dossier R-portable à côté du programme) avec jsonlite ; pip install pillow reportlab
+#  Lancement   : python3 doe.py   (Windows : py doe.py)
 #  Auteur : Jean-François BRUNET – JFBConseils – Novembre 2026
 #  Rev.   :
 # =============================================================================
@@ -36,18 +38,21 @@ import time
 import zipfile
 from pathlib import Path
 
-DOSSIER = Path(__file__).resolve().parent
+EST_WINDOWS = os.name == "nt"
+# exécutable figé (PyInstaller) : les fichiers R, les icônes et R-portable sont à côté de l'exécutable
+DOSSIER = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
 ONGLET_DEFAUT = "factoriel"          # famille affichée à l'ouverture
 DUREE_ACCUEIL = 4.0          # durée minimale d'affichage de l'écran d'accueil (secondes)
 ICONE = DOSSIER / "icons" / "DOE.png"
 SCRIPT_R = DOSSIER / "cli_doe.R"
 FICHIERS_R = ("cli_doe.R", "plans_doe.R", "moteur_doe.R", "graphiques_doe.R", "taguchi_doe.R")
 TITRE = "DOE — Plans d'expériences"
-EXT_PROJET = ".doeproj"
+EXT_PROJET = ".proj"
+EXT_PROJET_ANCIEN = ".doeproj"       # anciens projets : toujours ouverts
 FORMAT_PROJET = "DOE"
 VERSION_PROJET = 1
 MAX_ESSAIS = 5000
-SYSTEME = ("Ordre_essai", "Ordre_standard", "Type_point")      # colonnes gérées par le programme
+SYSTEME = ("Ordre_essai", "Ordre_standard", "Bloc", "Type_point")      # colonnes gérées par le programme
 RESERVES = {c.lower() for c in SYSTEME}
 
 
@@ -206,6 +211,81 @@ def options_fractions(k, res_max=99):
             continue
         out.append((f"2^({k}−{p}) — {2 ** (k - p)} essais — résolution {ROMAIN.get(r, r)}", gens))
     return out
+
+
+def mots_definissants(gens):
+    """Mots de la relation de définition (masques de bits sur les lettres), tous les produits de générateurs ; [] si invalide."""
+    mots = []
+    for g in gens:
+        cible, rhs = g.replace(" ", "").upper().split("=")
+        m = 1 << (ord(cible) - 65)
+        for ch in rhs.lstrip("+-"):
+            m ^= 1 << (ord(ch) - 65)
+        mots.append(m)
+    out = []
+    for s_ in range(1, 2 ** len(mots)):
+        m = 0
+        for j, w in enumerate(mots):
+            if s_ >> j & 1:
+                m ^= w
+        out.append(m)
+    return out
+
+
+def _mot(m, k):
+    return "".join(chr(65 + i) for i in range(k) if m >> i & 1)
+
+
+# couleur selon la résolution : rouge (III ou moins), orange (IV), vert (V et plus, plan complet)
+COULEURS_RESOLUTION = {"rouge": "#e57373", "orange": "#ffb74d", "vert": "#81c784", "vide": "#eeeeee"}
+
+
+def couleur_resolution(r):
+    return "vert" if r is None or r >= 5 else ("orange" if r == 4 else "rouge")
+
+
+def phrase_resolution(r):
+    if r is None:
+        return "Plan complet : tous les effets principaux et toutes les interactions sont estimables sans confusion."
+    if r >= 5:
+        return (f"Résolution {ROMAIN.get(r, r)} : les effets principaux ne sont confondus qu'avec des interactions d'ordre élevé "
+                "et les interactions à 2 facteurs ne sont pas confondues entre elles ni avec un effet principal. Choix sûr.")
+    if r == 4:
+        return ("Résolution IV : les effets principaux ne sont pas confondus avec des interactions à 2 facteurs, mais les interactions à 2 facteurs "
+                "sont confondues entre elles. À retenir si les interactions sont peu probables ou si l'on prévoit de compléter le plan.")
+    return ("Résolution III : les effets principaux sont confondus avec des interactions à 2 facteurs. "
+            "À réserver au criblage, quand on suppose que les interactions sont négligeables.")
+
+
+def table_alias(k, gens, ordre_max=2):
+    """Texte : relation de définition et alias des effets jusqu'à l'ordre ordre_max (alias d'ordre ≤ 3 affichés)."""
+    mots = mots_definissants(gens)
+    lignes = ["Relation de définition : I = " + " = ".join(_mot(w, k) for w in sorted(mots, key=lambda w: (bin(w).count("1"), w))), ""]
+    from itertools import combinations
+    for n in range(1, ordre_max + 1):
+        for comb in combinations(range(k), n):
+            e = sum(1 << i for i in comb)
+            al = sorted({e ^ w for w in mots}, key=lambda w: (bin(w).count("1"), w))
+            al = [_mot(w, k) for w in al if bin(w).count("1") <= 3]
+            lignes.append(f"{_mot(e, k)}" + (" = " + " = ".join(al) if al else " (sans alias d'ordre ≤ 3)"))
+        lignes.append("")
+    return "\n".join(lignes).rstrip()
+
+
+def cellules_table(complets=True):
+    """{(k, essais): (résolution ou None si plan complet, générateurs ou None)} pour k de 2 à 11 et 4 à 128 essais."""
+    d = {}
+    if complets:
+        for k in range(2, 8):
+            d[(k, 2 ** k)] = (None, None)
+    for k, liste in FRACTIONS.items():
+        for gens in liste:
+            n = 2 ** (k - len(gens))
+            if 4 <= n <= 128:
+                r = resolution_fraction(k, gens)
+                if r is not None:
+                    d[(k, n)] = (r, gens)
+    return d
 
 
 # =============================================================================
@@ -393,7 +473,7 @@ def tableau_tsv(cols, rows, entetes=None):
 
 
 def tableau_html(cols, rows, entetes=None, libre=False):
-    """Tableau HTML à bordures (collage dans Writer : vrai tableau)."""
+    """Tableau HTML à bordures (collage dans Writer : tableau)."""
     esc = html.escape
     ent = entetes or [str(c) if libre else libelle(c) for c in cols]
     out = ['<table border="1" cellspacing="0" cellpadding="3" style="border-collapse:collapse">',
@@ -409,10 +489,75 @@ def document_html(corps):
     return ('<html><head><meta charset="utf-8"></head><body style="font-family:sans-serif">\n' + corps + "\n</body></html>")
 
 
+def _copier_html_windows(root, texte, contenu_html):
+    """Presse-papiers Windows : format « HTML Format » (Writer, Word, LibreOffice reçoivent de vrais tableaux) + texte brut. True si réussi."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+        u32, k32 = ctypes.windll.user32, ctypes.windll.kernel32
+        u32.OpenClipboard.argtypes = [wintypes.HWND]
+        u32.OpenClipboard.restype = wintypes.BOOL
+        u32.RegisterClipboardFormatW.argtypes = [wintypes.LPCWSTR]
+        u32.RegisterClipboardFormatW.restype = wintypes.UINT
+        u32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+        u32.SetClipboardData.restype = wintypes.HANDLE
+        k32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+        k32.GlobalAlloc.restype = wintypes.HGLOBAL
+        k32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+        k32.GlobalLock.restype = ctypes.c_void_p
+        k32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+
+        corps = contenu_html
+        if "<body" in corps:
+            debut_frag = corps.index(">", corps.index("<body")) + 1
+            fin_frag = corps.rindex("</body>") if "</body>" in corps else len(corps)
+            corps = corps[debut_frag:fin_frag]
+        entete = ("Version:0.9\r\nStartHTML:{:010d}\r\nEndHTML:{:010d}\r\nStartFragment:{:010d}\r\nEndFragment:{:010d}\r\n")
+        pre = "<html><body>\r\n<!--StartFragment-->"
+        post = "<!--EndFragment-->\r\n</body></html>"
+        n_ent = len(entete.format(0, 0, 0, 0).encode("ascii"))
+        b_pre, b_corps, b_post = pre.encode("utf-8"), corps.encode("utf-8"), post.encode("utf-8")
+        sh = n_ent
+        sf = sh + len(b_pre)
+        ef = sf + len(b_corps)
+        eh = ef + len(b_post)
+        donnees = entete.format(sh, eh, sf, ef).encode("ascii") + b_pre + b_corps + b_post + b"\0"
+
+        def global_(octets, ):
+            h = k32.GlobalAlloc(0x0002, len(octets))          # GMEM_MOVEABLE
+            p = k32.GlobalLock(h)
+            ctypes.memmove(p, octets, len(octets))
+            k32.GlobalUnlock(h)
+            return h
+
+        fmt_html = u32.RegisterClipboardFormatW("HTML Format")
+        brut = (texte + "\r\n").replace("\r\n", "\n").replace("\n", "\r\n").encode("utf-16-le") + b"\0\0"
+        ouvert = False
+        for _ in range(10):                                    # le presse-papiers peut être occupé un instant
+            if u32.OpenClipboard(None):
+                ouvert = True
+                break
+            time.sleep(0.05)
+        if not ouvert:
+            return False
+        try:
+            u32.EmptyClipboard()
+            u32.SetClipboardData(fmt_html, global_(donnees))
+            u32.SetClipboardData(13, global_(brut))            # CF_UNICODETEXT
+        finally:
+            u32.CloseClipboard()
+        return True
+    except Exception:
+        return False
+
+
 def copier_presse_papiers(root, texte, contenu_html=None):
-    """Copie dans le presse-papiers : en HTML si possible (xclip ou wl-copy : Writer reçoit de vrais tableaux), sinon en texte.
+    """Copie dans le presse-papiers : en HTML si possible (xclip ou wl-copy : Writer reçoit des tableaux), sinon en texte.
     Retourne « html » ou « texte »."""
-    if contenu_html is not None:
+    if contenu_html is not None and EST_WINDOWS:
+        if _copier_html_windows(root, texte, contenu_html):
+            return "html"
+    elif contenu_html is not None:
         wayland = os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland"
         outils = [["wl-copy", "--type", "text/html"], ["xclip", "-selection", "clipboard", "-t", "text/html"]]
         if not wayland:
@@ -511,7 +656,7 @@ def plan_depuis_csv(famille, noms_facteurs, texte):
                 break
             noms_facteurs.append(nom)
         if len(noms_facteurs) < 2:
-            raise ErreurDOE("Impossible de reconnaître les facteurs du fichier (au moins deux colonnes de facteurs, placées avant les colonnes de réponses). "
+            raise ErreurDOE("Impossible de reconnaître les facteurs du fichier (au moins 2 colonnes de facteurs, placées avant les colonnes de réponses). "
                             "Saisir les noms des facteurs dans le tableau « Facteurs » puis recommencer.")
     cols, facteurs = {}, []
     for c in SYSTEME:
@@ -537,7 +682,7 @@ def plan_depuis_csv(famille, noms_facteurs, texte):
         cols = {"Ordre_essai": list(range(1, len(rangees) + 1)), **cols}
     if "Ordre_standard" not in cols:
         cols["Ordre_standard"] = list(range(1, len(rangees) + 1))
-    return Plan(famille, facteurs, cols, {}, "Plan reconstruit depuis un fichier importé", ["Plan reconstruit à partir d'un fichier CSV (la construction d'origine n'est pas connue)."])
+    return Plan(famille, facteurs, cols, {}, "Plan reconstruit depuis un fichier importé", ["Plan reconstruit à partir d'un CSV (construction d'origine inconnue)."])
 
 
 def options_deduites(p):
@@ -563,6 +708,11 @@ def options_deduites(p):
         for k in niveaux:
             complet *= k
         d["complet"] = len(comptes) >= complet
+    if "Bloc" in p.cols:
+        try:
+            d["blocs"] = len({int(v) for v in p.cols["Bloc"]})
+        except (TypeError, ValueError):
+            pass
     if "Ordre_essai" in p.cols and "Ordre_standard" in p.cols:
         d["aleatoire"] = list(p.cols["Ordre_essai"]) != list(p.cols["Ordre_standard"])
     return d
@@ -574,7 +724,7 @@ def importer_plan_csv(p, texte):
     ni un facteur devient (ou remplace) une réponse. Retourne (noms des réponses importées, remarques)."""
     noms, rangees = lire_csv_brut(texte)
     if len(set(n.lower() for n in noms if n)) != len([n for n in noms if n]):
-        raise ErreurDOE("Le fichier contient deux colonnes de même nom.")
+        raise ErreurDOE("Le fichier contient 2 colonnes de même nom.")
     if len(rangees) != p.n:
         raise ErreurDOE(f"Le plan compte {p.n} essais, mais le fichier contient {len(rangees)} ligne(s) de données.")
     bas = {n.lower(): j for j, n in enumerate(noms)}
@@ -735,7 +885,7 @@ class Resultat:
         return "\n\n".join(blocs)
 
     def html(self):
-        """Résultat en HTML : titre, lignes, vrais tableaux, remarques (collage dans Writer)."""
+        """Résultat en HTML : titre, lignes, tableaux, remarques (collage dans Writer)."""
         esc = html.escape
         out = []
         if self.titre:
@@ -760,27 +910,89 @@ def _nettoyer_temp():
         shutil.rmtree(d, ignore_errors=True)
 
 
-def verifier_r():
+def _version_r(chemin):
+    """Numéro de version d'un dossier R-x.y.z, sous forme de tuple (pour trier)."""
+    return tuple(int(n) for n in re.findall(r"\d+", chemin.parent.parent.name)) if chemin.parent.parent.name.startswith("R-") else (0,)
+
+
+def trouver_rscript():
+    """Chemin de Rscript : R-portable à côté du programme, PATH, puis installations Windows usuelles ; None si absent."""
+    if EST_WINDOWS:
+        for sous in ("R-portable", "R"):
+            for rel in (("bin", "Rscript.exe"), ("bin", "x64", "Rscript.exe")):
+                p = DOSSIER.joinpath(sous, *rel)
+                if p.is_file():
+                    return str(p)
     rs = shutil.which("Rscript")
+    if rs:
+        return rs
+    if EST_WINDOWS:
+        trouves = []
+        for racine in (os.environ.get("ProgramFiles"), os.environ.get("ProgramFiles(x86)"),
+                       os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs")):
+            if racine:
+                trouves += list(Path(racine).glob("R/R-*/bin/Rscript.exe")) + list(Path(racine).glob("R/R-*/bin/x64/Rscript.exe"))
+        if trouves:
+            return str(max(trouves, key=lambda c: (_version_r(c), "x64" in c.parts)))
+    return None
+
+
+def message_r_absent():
+    if EST_WINDOWS:
+        return ("R est introuvable. Installer R pour Windows (cran.r-project.org) puis le package jsonlite (install.packages(\"jsonlite\")), "
+                "ou placer un dossier « R-portable » à côté du programme.")
+    return "R est introuvable. Installer : sudo apt install -y r-base r-cran-jsonlite"
+
+
+def options_processus():
+    """Arguments de subprocess : lecture en UTF-8 et, sous Windows, pas de fenêtre de console."""
+    o = {"encoding": "utf-8", "errors": "replace", "stdin": subprocess.DEVNULL}
+    if EST_WINDOWS:
+        o["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    return o
+
+
+def ouvrir_fichier(chemin):
+    """Ouvre un fichier avec l'application associée du système."""
+    if EST_WINDOWS:
+        os.startfile(str(chemin))                      # noqa: S606
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", str(chemin)])
+    else:
+        subprocess.Popen(["xdg-open", str(chemin)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def verifier_r():
+    rs = trouver_rscript()
     if not rs:
-        return False, "R est introuvable. Installer : sudo apt install -y r-base r-cran-jsonlite"
+        return False, message_r_absent()
     manquants = [f for f in FICHIERS_R if not (DOSSIER / f).is_file()]
     if manquants:
         return False, "Fichier(s) R manquant(s) dans le dossier du programme : " + ", ".join(manquants)
     try:
-        r = subprocess.run([rs, "-e", "library(jsonlite)"], capture_output=True, text=True, timeout=60)
+        r = subprocess.run([rs, "-e", "library(jsonlite)"], capture_output=True, text=True, timeout=60, **options_processus())
     except Exception as e:
         return False, f"R inutilisable : {e}"
     if r.returncode != 0:
-        return False, "Le package R « jsonlite » est absent. Installer : sudo apt install -y r-cran-jsonlite"
+        return False, ("Le package R « jsonlite » est absent. " + ("Dans R : install.packages(\"jsonlite\")" if EST_WINDOWS else "Installer : sudo apt install -y r-cran-jsonlite"))
     return True, "R prêt."
+
+
+def message_erreur_r(texte):
+    """Remplace par un message clair les erreurs R techniques liées aux facteurs qualitatifs."""
+    t = texte.lower()
+    if "non numérique" in t or "non-numeric" in t or "non numerique" in t:
+        return ("Ce calcul ne peut pas traiter un facteur qualitatif (attribut) comme une variable numérique. "
+                "Dans les graphiques du modèle, choisir deux facteurs quantitatifs pour les axes et fixer un niveau pour chaque facteur qualitatif. "
+                "Si l'erreur persiste, retirer ce facteur du modèle ou utiliser le plan avec des facteurs quantitatifs.\n\n(Détail R : " + texte + ")")
+    return texte
 
 
 def appeler_r(commande, params, plan=None, timeout=240, conserver=True):
     """Lance cli_doe.R ; retourne (dict du résultat, dossier). Le dossier est supprimé si conserver=False."""
-    rs = shutil.which("Rscript")
+    rs = trouver_rscript()
     if not rs:
-        raise ErreurDOE("R est introuvable. Installer : sudo apt install -y r-base r-cran-jsonlite")
+        raise ErreurDOE(message_r_absent())
     dossier = Path(tempfile.mkdtemp(prefix="doe_"))
     _dossiers_temp.append(dossier)
     try:
@@ -789,9 +1001,9 @@ def appeler_r(commande, params, plan=None, timeout=240, conserver=True):
             plan.ecrire_csv_r(dossier / "plan.csv")
             corps["meta"] = plan.meta_r()
         (dossier / "params.json").write_text(json.dumps(corps, ensure_ascii=False), encoding="utf-8")
-        env = dict(os.environ, LC_ALL="C.UTF-8", LANG="C.UTF-8")
+        env = dict(os.environ) if EST_WINDOWS else dict(os.environ, LC_ALL="C.UTF-8", LANG="C.UTF-8")
         try:
-            p = subprocess.run([rs, str(SCRIPT_R), str(dossier)], capture_output=True, text=True, timeout=timeout, env=env)
+            p = subprocess.run([rs, str(SCRIPT_R), str(dossier)], capture_output=True, text=True, timeout=timeout, env=env, **options_processus())
         except subprocess.TimeoutExpired:
             raise ErreurDOE("Le calcul R a dépassé le délai autorisé.")
         sortie = dossier / "resultat.json"
@@ -800,7 +1012,7 @@ def appeler_r(commande, params, plan=None, timeout=240, conserver=True):
             raise ErreurDOE("R n'a produit aucun résultat. " + (detail[-1] if detail else ""))
         brut = json.loads(sortie.read_text(encoding="utf-8"))
         if not brut.get("ok"):
-            raise ErreurDOE(str(brut.get("erreur", "Erreur de calcul.")))
+            raise ErreurDOE(message_erreur_r(str(brut.get("erreur", "Erreur de calcul."))))
         if not conserver:
             shutil.rmtree(dossier, ignore_errors=True)
         return brut, dossier
@@ -832,6 +1044,137 @@ def generer_plan(famille, commande, params, facteurs):
 
 
 # =============================================================================
+#  Rapport PDF (reportlab)
+# =============================================================================
+def verifier_reportlab():
+    try:
+        import reportlab  # noqa: F401
+    except ImportError:
+        return False, "Le module reportlab est absent. Installer : sudo apt install -y python3-reportlab"
+    return True, ""
+
+
+def _polices_pdf():
+    """Enregistre DejaVu (Linux) ou Arial / Consolas (Windows) si présents (accents, α, −, ²), sinon Helvetica / Courier. Retourne (normale, gras, chasse fixe)."""
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.ttfonts import TTFont
+    windir = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
+    jeux = [("/usr/share/fonts/truetype/dejavu", "DejaVuSans.ttf", "DejaVuSans-Bold.ttf", "DejaVuSansMono.ttf"),
+            ("/usr/share/fonts/dejavu", "DejaVuSans.ttf", "DejaVuSans-Bold.ttf", "DejaVuSansMono.ttf"),
+            (str(windir), "arial.ttf", "arialbd.ttf", "consola.ttf"),
+            (str(windir), "segoeui.ttf", "segoeuib.ttf", "consola.ttf"),
+            (str(windir), "arial.ttf", "arialbd.ttf", "cour.ttf")]
+    for dossier, normal, gras, fixe in jeux:
+        d = Path(dossier)
+        if (d / normal).is_file() and (d / gras).is_file() and (d / fixe).is_file():
+            try:
+                pdfmetrics.registerFont(TTFont("DOE-Sans", str(d / normal)))
+                pdfmetrics.registerFont(TTFont("DOE-Sans-Bold", str(d / gras)))
+                pdfmetrics.registerFont(TTFont("DOE-Mono", str(d / fixe)))
+                return "DOE-Sans", "DOE-Sans-Bold", "DOE-Mono"
+            except Exception:
+                continue
+    return "Helvetica", "Helvetica-Bold", "Courier"
+
+
+def generer_pdf(chemin, titre_famille, plans, entrees, meta=None):
+    """Rapport PDF. plans : [(clé de famille, Plan)] ; entrees : [(clé de famille, heure ISO, Resultat)] ; meta : titre, auteur, conclusion."""
+    import textwrap
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.styles import ParagraphStyle
+    from reportlab.lib.units import mm
+    from reportlab.pdfbase.pdfmetrics import stringWidth
+    from reportlab.platypus import Image, PageBreak, Paragraph, Preformatted, SimpleDocTemplate, Spacer, Table, TableStyle
+    from xml.sax.saxutils import escape
+
+    normal, gras, fixe = _polices_pdf()
+    bleu = colors.HexColor("#1f4e8c")
+    st_h1 = ParagraphStyle("h1", fontName=gras, fontSize=18, textColor=bleu, spaceAfter=6, leading=22)
+    st_h2 = ParagraphStyle("h2", fontName=gras, fontSize=13, textColor=bleu, spaceBefore=6, spaceAfter=4, leading=16)
+    st_h3 = ParagraphStyle("h3", fontName=gras, fontSize=10, textColor=bleu, spaceBefore=6, spaceAfter=3)
+    st_p = ParagraphStyle("p", fontName=normal, fontSize=9, leading=12)
+    st_pet = ParagraphStyle("pet", fontName=normal, fontSize=8, leading=10, textColor=colors.HexColor("#555555"))
+    st_rem = ParagraphStyle("rem", fontName=normal, fontSize=8.5, leading=11, textColor=colors.HexColor("#8a5a00"))
+    st_pre = ParagraphStyle("pre", fontName=fixe, fontSize=7.5, leading=9.2)
+    marge = 15 * mm
+    largeur = A4[0] - 2 * marge
+
+    def pied(canvas, doc):
+        canvas.saveState()
+        canvas.setFont(normal, 7.5)
+        canvas.setFillColor(colors.HexColor("#666666"))
+        canvas.drawString(marge, 9 * mm, f"{TITRE} — JFBConseils")
+        canvas.drawRightString(A4[0] - marge, 9 * mm, f"Page {doc.page}")
+        canvas.restoreState()
+
+    def tableau(cols, rows, entetes, taille=7.5):
+        data = [[str(e) for e in entetes]] + [[("" if v is None else str(v)) for v in r] for r in rows]
+        larg = [max(stringWidth(l, gras if i == 0 else normal, taille) for i, l in enumerate(col_)) + 8 for col_ in zip(*data)]
+        if sum(larg) > largeur:
+            larg = [w * largeur / sum(larg) for w in larg]
+        t = Table(data, colWidths=larg, repeatRows=1, hAlign="LEFT")
+        t.setStyle(TableStyle([("FONTNAME", (0, 0), (-1, 0), gras), ("FONTNAME", (0, 1), (-1, -1), normal), ("FONTSIZE", (0, 0), (-1, -1), taille),
+                               ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#eef3fa")), ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#bbbbbb")),
+                               ("ALIGN", (1, 1), (-1, -1), "RIGHT"), ("ALIGN", (0, 0), (-1, 0), "CENTER"), ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                               ("TOPPADDING", (0, 0), (-1, -1), 1.5), ("BOTTOMPADDING", (0, 0), (-1, -1), 1.5)]))
+        return t
+
+    def texte_fixe(lignes):
+        sortie = []
+        for l in lignes:
+            sortie += textwrap.wrap(l, 112, subsequent_indent="    ", drop_whitespace=False, replace_whitespace=False) or [""]
+        return Preformatted("\n".join(sortie), st_pre)
+
+    meta = meta or {}
+    titre_rapport = (meta.get("titre") or "").strip() or "Rapport — plans d'expériences"
+    auteur = (meta.get("auteur") or "").strip()
+    el = [Paragraph(escape(titre_rapport), st_h1),
+          Paragraph(f"Établi le {datetime.datetime.now().strftime('%d/%m/%Y à %H:%M')}" + (f" par {escape(auteur)}" if auteur else "") + ".", st_p), Spacer(1, 6)]
+    conclusion = (meta.get("conclusion") or "").strip()
+    if conclusion:
+        el.append(Paragraph("Conclusions et commentaires", st_h2))
+        for par in conclusion.split("\n"):
+            el.append(Paragraph(escape(par) if par.strip() else "&nbsp;", st_p))
+        el.append(Spacer(1, 8))
+    for cle, plan in plans:
+        el.append(Paragraph(f"Plan — {escape(titre_famille(cle))}", st_h2))
+        el.append(Paragraph(f"{escape(plan.titre)} — {plan.n} essais.", st_p))
+        el.append(Spacer(1, 4))
+        cols = plan.ordre_colonnes()
+        rows = [[fmt_nombre(plan.cols[c][i], 6) if isinstance(plan.cols[c][i], float) else plan.cols[c][i] for c in cols] for i in range(plan.n)]
+        el.append(tableau(cols, rows, cols))
+        if plan.lignes:
+            el += [Spacer(1, 4), texte_fixe(plan.lignes)]
+        el.append(Spacer(1, 10))
+    for cle, heure, r in entrees:
+        el.append(PageBreak() if el and (plans or len(el) > 4) else Spacer(1, 1))
+        el.append(Paragraph(escape(r.titre), st_h2))
+        el.append(Paragraph(f"{escape(titre_famille(cle))} — {escape(heure.replace('T', ' '))}", st_pet))
+        el.append(Spacer(1, 4))
+        if r.lignes:
+            el.append(texte_fixe(r.lignes))
+        for nom, (cols, rows) in r.tables.items():
+            lib = nom in r.libres
+            el.append(Paragraph(escape(libelle(nom)), st_h3))
+            el.append(tableau(cols, [[fmt_cellule(c, v, lib) for c, v in zip(cols, ligne)] for ligne in rows],
+                              [str(c) if lib else libelle(c) for c in cols]))
+        for a in r.avertissements:
+            el.append(Paragraph("Remarque : " + escape(a), st_rem))
+        for f in r.figures:
+            try:
+                im = Image(str(f))
+                k = min(1.0, largeur / im.imageWidth, (A4[1] - 2 * marge - 20 * mm) / im.imageHeight)
+                im.drawWidth, im.drawHeight = im.imageWidth * k, im.imageHeight * k
+                el += [Spacer(1, 6), im]
+            except Exception:
+                pass
+    doc = SimpleDocTemplate(str(chemin), pagesize=A4, leftMargin=marge, rightMargin=marge, topMargin=marge, bottomMargin=16 * mm,
+                            title=titre_rapport, author=auteur or "JFBConseils")
+    doc.build(el, onFirstPage=pied, onLaterPages=pied)
+
+
+# =============================================================================
 #  Projet : enregistrement et reprise
 # =============================================================================
 RE_FIGURE_PROJET = re.compile(r"^figures/(\d{1,5})/([A-Za-z0-9_.\-]{1,80}\.png)$")
@@ -847,7 +1190,7 @@ def enregistrer_projet(chemin, plans, entrees, meta=None):
     for i, (fam, heure, res, inclus) in enumerate(entrees):
         for f in res.figures:
             fichiers.append((f"figures/{i}/{f.name}", f))
-        projet["journal"].append({"famille": fam, "heure": heure, "inclus": bool(inclus), "brut": res.brut})
+        projet["journal"].append({"famille": fam, "heure": heure, "inclus": bool(inclus), "zone": getattr(res, "zone_nom", "") or res.commande, "brut": res.brut})
     chemin = Path(chemin)
     tmp = chemin.with_name(chemin.name + ".tmp")
     try:
@@ -862,7 +1205,7 @@ def enregistrer_projet(chemin, plans, entrees, meta=None):
 
 
 def lire_projet(chemin):
-    invalide = ErreurDOE("Ce fichier n'est pas un projet valide du programme DOE.")
+    invalide = ErreurDOE("Ce fichier n'est pas un projet valide.")
     try:
         z = zipfile.ZipFile(chemin)
     except (zipfile.BadZipFile, OSError):
@@ -894,7 +1237,9 @@ def lire_projet(chemin):
                 m = RE_FIGURE_PROJET.match(nom)
                 if m and int(m.group(1)) == i and info.file_size <= LIMITE_PNG_PROJET:
                     (dossier / m.group(2)).write_bytes(z.read(nom))
-            entrees.append((str(e.get("famille", "")), str(e.get("heure", "")), Resultat(e["brut"], dossier), bool(e.get("inclus", True))))
+            res = Resultat(e["brut"], dossier)
+            res.zone_nom = str(e.get("zone") or res.commande or "")
+            entrees.append((str(e.get("famille", "")), str(e.get("heure", "")), res, bool(e.get("inclus", True))))
     meta = projet.get("meta") if isinstance(projet.get("meta"), dict) else {}
     return meta, plans, entrees
 
@@ -1054,6 +1399,7 @@ class PanneauGraphiques:
         self.lbl = ttk.Label(barre, text="", width=16, anchor="center")
         self.lbl.pack(side="left")
         ttk.Button(barre, text="▶", width=3, command=lambda: self.aller(1)).pack(side="left")
+        ttk.Button(barre, text="Copier le graphique", command=self.copier).pack(side="left", padx=(10, 0))
         ttk.Button(barre, text="Enregistrer le graphique…", command=self.enregistrer).pack(side="left", padx=10)
         if plein_ecran:
             ttk.Button(barre, text="Plein écran", command=plein_ecran).pack(side="left")
@@ -1107,6 +1453,42 @@ class PanneauGraphiques:
                                           filetypes=[("Image PNG", "*.png")], initialdir=str(Path.home()))
         if chemin:
             shutil.copy(src, chemin)
+
+    def copier(self):
+        """Place le graphique affiché dans le presse-papiers (collage dans Writer, Word, etc.)."""
+        from tkinter import messagebox
+        parent = self.frame.winfo_toplevel()
+        if not self.figures:
+            messagebox.showinfo(TITRE, "Rien à copier : aucun graphique n'est affiché.", parent=parent)
+            return
+        src = str(self.figures[self.i])
+        if EST_WINDOWS:
+            try:
+                ps = ("Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing; "
+                      "$i=[System.Drawing.Image]::FromFile($env:DOE_IMAGE); [System.Windows.Forms.Clipboard]::SetImage($i); $i.Dispose()")
+                r = subprocess.run(["powershell", "-NoProfile", "-STA", "-Command", ps], timeout=30, env=dict(os.environ, DOE_IMAGE=src),
+                                   capture_output=True, text=True, **options_processus())
+                if r.returncode != 0:
+                    raise RuntimeError((r.stderr or "échec PowerShell").strip().splitlines()[0])
+                messagebox.showinfo(TITRE, "Graphique copié\n\nColler avec Ctrl+V", parent=parent)
+            except Exception as e:
+                messagebox.showerror(TITRE, f"Copie impossible : {e}\n\n« Enregistrer le graphique… » crée un fichier PNG à insérer.", parent=parent)
+            return
+        for cmd in (["wl-copy", "--type", "image/png"], ["xclip", "-selection", "clipboard", "-t", "image/png"]):
+            if shutil.which(cmd[0]):
+                try:
+                    if cmd[0] == "wl-copy":
+                        with open(src, "rb") as f:
+                            subprocess.run(cmd, stdin=f, check=True, timeout=10)
+                    else:
+                        subprocess.Popen(cmd + ["-i", src], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)   # xclip reste actif pour servir le presse-papiers
+                    messagebox.showinfo(TITRE, "Graphique copié\n\nColler avec Ctrl+V", parent=parent)
+                    return
+                except Exception as e:
+                    messagebox.showerror(TITRE, f"Copie impossible : {e}", parent=parent)
+                    return
+        messagebox.showinfo(TITRE, "La copie dans le presse-papiers demande l'outil « xclip » (ou « wl-clipboard » sous Wayland) :\n"
+                                   "sudo apt install -y xclip\n\nEn attendant, « Enregistrer le graphique… » crée un fichier PNG à insérer.", parent=parent)
 
 
 class Visionneuse:
@@ -1237,7 +1619,7 @@ class ZoneResultat:
         self.graphes.definir(res.figures)
 
     def copier(self, mode):
-        """texte : texte à chasse fixe ; writer : titre, lignes et vrais tableaux (HTML) ; calc : tableaux séparés par des tabulations."""
+        """texte : texte à chasse fixe ; writer : titre, lignes et tableaux (HTML) ; calc : tableaux séparés par des tabulations."""
         from tkinter import messagebox
         res = self.resultat
         if res is None:
@@ -1255,8 +1637,8 @@ class ZoneResultat:
             self.app.statut("Tableaux copiés : Ctrl+V dans une feuille Calc.")
         elif mode == "writer":
             forme = copier_presse_papiers(racine, res.texte(), res.html())
-            self.app.statut("Résultat copié avec de vrais tableaux : Ctrl+V dans Writer." if forme == "html" else
-                            "Résultat copié en texte (pour de vrais tableaux dans Writer : sudo apt install xclip).")
+            self.app.statut("Résultat copié avec des tableaux : Ctrl+V dans Writer." if forme == "html" else
+                            "Résultat copié en texte (pour des tableaux dans Writer : sudo apt install xclip).")
         else:
             racine.clipboard_clear()
             racine.clipboard_append(res.texte() + "\n")
@@ -1277,6 +1659,143 @@ class ZoneResultat:
         for f in self.resultat.figures:
             shutil.copy(f, p.with_name(f"{p.stem}_{f.name}"))
         self.app.statut(f"Résultat enregistré : {p.name}" + (" (figures PNG à côté)" if self.resultat.figures else ""))
+
+
+class DialogueTablePlans:
+    """Table de choix des plans à 2 niveaux : facteurs × essais, colorée selon la résolution (rouge III, orange IV, vert V et plus)."""
+
+    ESSAIS = (4, 8, 16, 32, 64, 128)
+
+    def __init__(self, famille):
+        import tkinter as tk
+        from tkinter import ttk, font as tkfont
+        self.fam = famille
+        self.criblage = famille.cle == "criblage"
+        self.cel = dict(cellules_table(complets=True))
+        self.choix = None
+        self.win = tk.Toplevel(famille.app.root)
+        self.win.title(f"{TITRE} — choix d'un plan")
+        self.win.transient(famille.app.root)
+        cadre = ttk.Frame(self.win, padding=12)
+        cadre.pack(fill="both", expand=True)
+        ttk.Label(cadre, justify="left", wraplength=640,
+                  text="Cliquer sur une case (nombre de facteurs × nombre d'essais) pour voir ce que le plan confond ; double-clic ou « Utiliser ce plan » pour le choisir."
+                  ).pack(anchor="w")
+        grille = ttk.Frame(cadre)
+        grille.pack(anchor="w", pady=8)
+        police = tkfont.nametofont("TkDefaultFont")
+        tk.Label(grille, text="Facteurs ↓  /  Essais →", font=(police.actual("family"), 9, "bold")).grid(row=0, column=0, padx=2, pady=2, sticky="w")
+        for j, n in enumerate(self.ESSAIS):
+            tk.Label(grille, text=str(n), font=(police.actual("family"), 9, "bold"), width=9).grid(row=0, column=j + 1, padx=1, pady=1)
+        self.boites = {}
+        kmax = 11
+        for i, k in enumerate(range(2, kmax + 1)):
+            tk.Label(grille, text=str(k), font=(police.actual("family"), 9, "bold")).grid(row=i + 1, column=0, sticky="e", padx=4)
+            for j, n in enumerate(self.ESSAIS):
+                v = self.cel.get((k, n))
+                if v is None:
+                    texte, fond = "", COULEURS_RESOLUTION["vide"]
+                else:
+                    texte = "Complet" if v[0] is None else ROMAIN.get(v[0], str(v[0]))
+                    fond = COULEURS_RESOLUTION[couleur_resolution(v[0])]
+                b = tk.Label(grille, text=texte, bg=fond, width=9, height=1, relief="raised" if v else "flat", bd=2, font=(police.actual("family"), 9))
+                b.grid(row=i + 1, column=j + 1, padx=1, pady=1)
+                if v:
+                    b.bind("<Button-1>", lambda e, c=(k, n): self.selectionner(c))
+                    b.bind("<Double-Button-1>", lambda e, c=(k, n): (self.selectionner(c), self.utiliser()))
+                    b.configure(cursor="hand2")
+                self.boites[(k, n)] = b
+        leg = ttk.Frame(cadre)
+        leg.pack(anchor="w")
+        for cle, t in (("rouge", "Résolution III : effets principaux confondus avec des interactions"), ("orange", "Résolution IV : interactions confondues entre elles"),
+                       ("vert", "Résolution V et plus (ou plan complet) : pas de confusion")):
+            tk.Label(leg, text="   ", bg=COULEURS_RESOLUTION[cle], relief="raised", bd=1).pack(side="left", padx=(0, 3))
+            ttk.Label(leg, text=t).pack(side="left", padx=(0, 12))
+        self.v_info = tk.StringVar(value="Aucun plan sélectionné.")
+        ttk.Label(cadre, textvariable=self.v_info, wraplength=640, justify="left", font=(police.actual("family"), 10, "bold")).pack(anchor="w", pady=(8, 2))
+        self.texte = tk.Text(cadre, width=80, height=14, font=tkfont.nametofont("TkFixedFont"), wrap="word")
+        self.texte.pack(fill="both", expand=True)
+        self.texte.configure(state="disabled")
+        barre = ttk.Frame(cadre)
+        barre.pack(fill="x", pady=(8, 0))
+        self.bt = ttk.Button(barre, text="Utiliser ce plan", command=self.utiliser, state="disabled")
+        self.bt.pack(side="right")
+        ttk.Button(barre, text="Fermer", command=self.win.destroy).pack(side="right", padx=6)
+        self.win.bind("<Escape>", lambda e: self.win.destroy())
+        _placer_fenetre(self.win, famille.app.root, 700)
+
+    def selectionner(self, c):
+        for cc, b in self.boites.items():
+            b.configure(relief="sunken" if cc == c else ("raised" if cc in self.cel else "flat"))
+        self.choix = c
+        k, n = c
+        r, gens = self.cel[c]
+        self.bt.configure(state="normal")
+        if gens is None:
+            self.v_info.set(f"Plan complet 2^{k} — {n} essais")
+            texte = phrase_resolution(None)
+        else:
+            self.v_info.set(f"Plan 2^({k}−{len(gens)}) — {n} essais — résolution {ROMAIN.get(r, r)} — générateurs : {' ; '.join(gens)}")
+            texte = phrase_resolution(r) + "\n\n" + table_alias(k, gens)
+        self.texte.configure(state="normal")
+        self.texte.delete("1.0", "end")
+        self.texte.insert("1.0", texte)
+        self.texte.configure(state="disabled")
+
+    def utiliser(self):
+        if self.choix is None:
+            return
+        k, n = self.choix
+        r, gens = self.cel[self.choix]
+        self.fam.appliquer_choix_table(k, gens)
+        self.win.destroy()
+
+
+def ajouter_menu_edition(widget, avant=None, apres=None):
+    """Menu contextuel (clic droit) Couper / Copier / Coller / Tout sélectionner pour un champ de saisie ou une zone de texte.
+    avant() / apres() sont appelés à l'ouverture et à la fermeture du menu (utile si la perte du focus a un effet)."""
+    import tkinter as tk
+    menu = tk.Menu(widget, tearoff=0)
+
+    def agir(evenement):
+        def f():
+            try:
+                widget.event_generate(evenement)
+            except tk.TclError:
+                pass
+            widget.focus_set()
+        return f
+
+    def tout():
+        try:
+            if isinstance(widget, tk.Text):
+                widget.tag_add("sel", "1.0", "end-1c")
+            else:
+                widget.select_range(0, "end")
+        except tk.TclError:
+            pass
+        widget.focus_set()
+    menu.add_command(label="Couper", command=agir("<<Cut>>"))
+    menu.add_command(label="Copier", command=agir("<<Copy>>"))
+    menu.add_command(label="Coller", command=agir("<<Paste>>"))
+    menu.add_separator()
+    menu.add_command(label="Tout sélectionner", command=tout)
+
+    def ouvrir(ev):
+        widget.focus_set()
+        if avant:
+            avant()
+        try:
+            menu.tk_popup(ev.x_root, ev.y_root)
+        finally:
+            menu.grab_release()
+        if apres:
+            widget.after(150, apres)
+        return "break"
+    widget.bind("<Button-3>", ouvrir)
+    if sys.platform == "darwin":
+        widget.bind("<Button-2>", ouvrir)
+    return menu
 
 
 class DialogueCollage:
@@ -1304,14 +1823,28 @@ class DialogueCollage:
         ttk.Radiobutton(ligne, text="ordre standard", variable=self.v_ordre, value="standard").pack(side="left", padx=6)
         self.texte = tk.Text(cadre, width=70, height=14, font=tkfont.nametofont("TkFixedFont"), undo=True)
         self.texte.pack(fill="both", expand=True)
+        ajouter_menu_edition(self.texte)
+        self.texte.bind("<Control-a>", lambda e: (self.texte.tag_add("sel", "1.0", "end-1c"), "break")[1])
         barre = ttk.Frame(cadre)
         barre.pack(fill="x", pady=(8, 0))
+        ttk.Button(barre, text="Coller", command=self.coller_presse_papiers).pack(side="left", padx=(0, 6))
         ttk.Button(barre, text="Ouvrir un fichier…", command=self.ouvrir).pack(side="left")
         ttk.Button(barre, text="Valider", command=self.valider).pack(side="right")
         ttk.Button(barre, text="Annuler", command=self.win.destroy).pack(side="right", padx=6)
         self.win.bind("<Escape>", lambda e: self.win.destroy())
         _placer_fenetre(self.win, famille.app.root, 620)
         self.texte.focus_set()
+
+    def coller_presse_papiers(self):
+        """Remplace le contenu de la zone par le presse-papiers (colonne copiée depuis un tableur, par exemple)."""
+        from tkinter import messagebox
+        try:
+            texte = self.win.clipboard_get()
+        except Exception:
+            messagebox.showinfo(TITRE, "Le presse-papiers ne contient pas de texte.", parent=self.win)
+            return
+        self.texte.delete("1.0", "end")
+        self.texte.insert("1.0", texte)
 
     def ouvrir(self):
         from tkinter import filedialog, messagebox
@@ -1391,7 +1924,7 @@ class Famille:
         self.interactions = []
         self.dernier_optimum = None
         self.v_nb = tk.StringVar(value=str(self.cfg["defaut"]))
-        self.opt = {"rep": tk.StringVar(value="1"), "centres": tk.StringVar(value="0"), "alea": tk.BooleanVar(value=True), "graine": tk.StringVar(),
+        self.opt = {"rep": tk.StringVar(value="1"), "centres": tk.StringVar(value="0"), "blocs": tk.StringVar(value="1"), "alea": tk.BooleanVar(value=True), "graine": tk.StringVar(),
                     "methode": tk.StringVar(), "nb_essais": tk.StringVar(value="Automatique"), "type": tk.StringVar(), "fraction": tk.StringVar(),
                     "gens": tk.StringVar(), "tableau": tk.StringVar(value="Automatique"), "nrep": tk.StringVar(value="3"),
                     "alpha_mode": tk.StringVar(value=ALPHAS[0][0]), "alpha": tk.StringVar(), "degre": tk.StringVar(value="2"),
@@ -1410,7 +1943,6 @@ class Famille:
         modeles = MODELES.get(cle)
         self.v_modele = tk.StringVar(value=libelle_de(MODELE_DEFAUT.get(cle), modeles) if modeles else "")
         self.v_reduire = tk.BooleanVar(value=False)
-        self.v_aout = tk.StringVar(value="0,05")
         self.v_pseudo = tk.BooleanVar(value=True)
         self.v_rsb = tk.StringVar(value=TYPES_RSB[0][0])
         self.v_regroup = tk.BooleanVar(value=True)
@@ -1481,7 +2013,7 @@ class Famille:
         ttk.Label(parent, text=texte).grid(row=r, column=col, sticky="e", padx=(6, 4), pady=2)
         widget.grid(row=r, column=col + 1, columnspan=span, sticky="w", pady=2)
 
-    def _commun(self, parent, r, centres=True, repetitions=True):
+    def _commun(self, parent, r, centres=True, repetitions=True, blocs=False):
         ttk = self.app.ttk
         if repetitions:
             self._lg(parent, r, "Répétitions du plan", ttk.Entry(parent, textvariable=self.opt["rep"], width=6))
@@ -1489,8 +2021,12 @@ class Famille:
         if centres:
             self._lg(parent, r, "Points centraux", ttk.Entry(parent, textvariable=self.opt["centres"], width=6))
             r += 1
+        if blocs:
+            self._lg(parent, r, "Blocs", ttk.Entry(parent, textvariable=self.opt["blocs"], width=6))
+            ttk.Label(parent, text="1 = sans blocs (voir l'aide)", foreground="#666666").grid(row=r, column=2, sticky="w", padx=6)
+            r += 1
         ttk.Checkbutton(parent, text="Ordre d'exécution aléatoire", variable=self.opt["alea"]).grid(row=r, column=0, columnspan=3, sticky="w", padx=6, pady=2)
-        self._lg(parent, r + 1, "Valeur d'initialisation (facultatif)", ttk.Entry(parent, textvariable=self.opt["graine"], width=8))
+        self._lg(parent, r + 1, "Graine (facultatif)", ttk.Entry(parent, textvariable=self.opt["graine"], width=8))
         return r + 2
 
     def _options_criblage(self, p):
@@ -1503,9 +2039,10 @@ class Famille:
         self.cb_frac = ttk.Combobox(p, textvariable=self.opt["fraction"], state="readonly", width=38)
         self._lg(p, 2, "Fraction", self.cb_frac, span=2)
         self.cb_frac.bind("<<ComboboxSelected>>", lambda e: self._choisir_fraction())
+        ttk.Button(p, text="Table des plans…", command=self.ouvrir_table_plans).grid(row=4, column=2, padx=6, sticky="w")
         self.ent_gens = ttk.Entry(p, textvariable=self.opt["gens"], width=38)
         self._lg(p, 3, "Générateurs", self.ent_gens, span=2)
-        self._commun(p, 4)
+        self._commun(p, 4, blocs=True)
 
     def _options_factoriel(self, p):
         ttk = self.app.ttk
@@ -1515,9 +2052,10 @@ class Famille:
         self.cb_frac = ttk.Combobox(p, textvariable=self.opt["fraction"], state="readonly", width=38)
         self._lg(p, 1, "Fraction", self.cb_frac, span=2)
         self.cb_frac.bind("<<ComboboxSelected>>", lambda e: self._choisir_fraction())
+        ttk.Button(p, text="Table des plans…", command=self.ouvrir_table_plans).grid(row=3, column=2, padx=6, sticky="w")
         self.ent_gens = ttk.Entry(p, textvariable=self.opt["gens"], width=38)
         self._lg(p, 2, "Générateurs", self.ent_gens, span=2)
-        self._commun(p, 3)
+        self._commun(p, 3, blocs=True)
 
     def _options_taguchi(self, p):
         ttk = self.app.ttk
@@ -1568,7 +2106,7 @@ class Famille:
         self._lg(p, 5, "Points centraux", ttk.Entry(p, textvariable=self.opt["centres"], width=6))
         self._lg(p, 6, "Répétitions du plan", ttk.Entry(p, textvariable=self.opt["rep"], width=6))
         ttk.Checkbutton(p, text="Ordre d'exécution aléatoire", variable=self.opt["alea"]).grid(row=7, column=0, columnspan=3, sticky="w", padx=6)
-        self._lg(p, 8, "Valeur d'initialisation (facultatif)", ttk.Entry(p, textvariable=self.opt["graine"], width=8))
+        self._lg(p, 8, "Graine (facultatif)", ttk.Entry(p, textvariable=self.opt["graine"], width=8))
         self._etat_options()
 
     def _etat_options(self):
@@ -1603,7 +2141,7 @@ class Famille:
             k = int(self.v_nb.get())
         except ValueError:
             return
-        opts = options_fractions(k, res_max=4 if self.cle == "criblage" else 99)
+        opts = options_fractions(k)
         self.frac_options = opts
         self.cb_frac.configure(values=[l for l, _ in opts])
         if opts:
@@ -1613,6 +2151,34 @@ class Famille:
         else:
             self.opt["fraction"].set("")
             self.opt["gens"].set("")
+
+    def ouvrir_table_plans(self):
+        DialogueTablePlans(self)
+
+    def appliquer_choix_table(self, k, gens):
+        """Reporte dans le formulaire un choix de la table (nombre de facteurs, plan complet ou fraction de générateurs donnés)."""
+        if self.cle == "criblage" and gens is None:       # plan complet : relève de l'onglet Factoriel
+            fam = self.app.familles["factoriel"]
+            fam.appliquer_choix_table(k, None)
+            self.app.nb.select(self.app.cadres["factoriel"])
+            self.app.statut(f"Plan complet à {k} facteurs : onglet Factoriel.")
+            return
+        if self.cle == "criblage":
+            self.opt["methode"].set("Fractionnaire 2^(k−p)")
+        elif gens is None:
+            self.opt["type"].set("Plan complet")
+        else:
+            self.opt["type"].set("Plan fractionnaire")
+        self.v_nb.set(str(k))
+        self._maj_nb()
+        if gens is not None:
+            for l, g in getattr(self, "frac_options", []):
+                if g == gens:
+                    self.opt["fraction"].set(l)
+                    break
+            self._choisir_fraction()
+        self._etat_options()
+        self.app.statut(f"Plan choisi : {k} facteurs" + ("." if gens is None else f", générateurs {' ; '.join(gens)}."))
 
     def _choisir_fraction(self):
         for l, g in self.frac_options:
@@ -1681,7 +2247,7 @@ class Famille:
                 niv = [x.strip() for x in (brut.split(";") if ";" in brut else brut.split())] if brut else []
                 niv = [x for x in niv if x]
                 if len(niv) < 2:
-                    raise ErreurDOE(f"« {nom} » : saisir au moins deux niveaux, séparés par des points-virgules.")
+                    raise ErreurDOE(f"« {nom} » : saisir au moins 2 niveaux, séparés par des points-virgules.")
                 if len(niv) == 4 or len(niv) > 5:
                     raise ErreurDOE(f"« {nom} » : 2, 3 ou 5 niveaux sont pris en charge.")
                 if len(set(niv)) != len(niv):
@@ -1704,7 +2270,7 @@ class Famille:
                     if self.cle == "surface":
                         raise ErreurDOE(f"« {nom} » : un plan de surface exige des facteurs quantitatifs (niveaux numériques).")
                     if a == b:
-                        raise ErreurDOE(f"« {nom} » : les deux niveaux doivent être différents.")
+                        raise ErreurDOE(f"« {nom} » : les 2 niveaux doivent être différents.")
                     res.append({"nom": nom, "type": "cat", "niveaux": [a, b]})
         return res
 
@@ -1719,10 +2285,11 @@ class Famille:
 
     def _params_plan(self, facteurs):
         o = self.opt
-        graine = lire_nombre(o["graine"].get(), "la valeur d'initialisation")
+        graine = lire_nombre(o["graine"].get(), "la graine")
         base = {"aleatoire": bool(o["alea"].get()), "graine": int(graine) if graine is not None else None}
         if self.cle in ("criblage", "factoriel"):
-            base.update({"facteurs": facteurs, "repetitions": self._entier(o["rep"], "Répétitions", 1, 1), "points_centraux": self._entier(o["centres"], "Points centraux", 0, 0)})
+            base.update({"facteurs": facteurs, "repetitions": self._entier(o["rep"], "Répétitions", 1, 1), "points_centraux": self._entier(o["centres"], "Points centraux", 0, 0),
+                         "blocs": self._entier(o["blocs"], "Blocs", 1, 1)})
             if self.cle == "criblage":
                 if o["methode"].get().startswith("Plackett"):
                     ne = o["nb_essais"].get()
@@ -1790,7 +2357,7 @@ class Famille:
             return
         a, b = sorted((n.index(self.v_ia.get()), n.index(self.v_ib.get())))
         if a == b:
-            messagebox.showinfo(TITRE, "Choisir deux facteurs différents.")
+            messagebox.showinfo(TITRE, "Choisir 2 facteurs différents.")
             return
         if (a, b) not in self.interactions:
             self.interactions.append((a, b))
@@ -1875,6 +2442,11 @@ class Famille:
         ay.pack(side="right", fill="y")
         self.arbre.pack(side="left", fill="both", expand=True)
         self.arbre.bind("<Double-1>", self._editer_cellule)
+        self.arbre.bind("<Control-v>", lambda e: self._coller_depuis_selection())
+        self.arbre.bind("<Control-V>", lambda e: self._coller_depuis_selection())
+        self.arbre.bind("<Button-3>", self._menu_tableau)
+        if sys.platform == "darwin":
+            self.arbre.bind("<Button-2>", self._menu_tableau)
         pan.add(corps, weight=3)
         bas = ttk.Frame(pan)
         self.desc = tk.Text(bas, wrap="word", height=8, state="disabled", padx=8, pady=6, font=tkfont.nametofont("TkFixedFont"), background="white", relief="solid", borderwidth=1)
@@ -1933,6 +2505,87 @@ class Famille:
             return
         self._ouvrir_editeur(iid, col, nom)
 
+    def _menu_tableau(self, ev):
+        """Clic droit sur une cellule de réponse : coller le presse-papiers (colonne ou bloc de cellules copié depuis un tableur) à partir de cette cellule."""
+        import tkinter as tk
+        a = self.arbre
+        if self.plan is None or a.identify_region(ev.x, ev.y) != "cell":
+            return
+        iid, col = a.identify_row(ev.y), a.identify_column(ev.x)
+        nom = self.plan.ordre_colonnes()[int(col[1:]) - 1]
+        if nom not in self.plan.reponses:
+            return
+        a.selection_set(iid)
+        menu = tk.Menu(a, tearoff=0)
+        menu.add_command(label=f"Coller à partir de cette cellule ({nom})", command=lambda: self._coller_grille(iid, nom))
+        menu.add_command(label="Vider cette cellule", command=lambda: self._vider_cellule(iid, nom))
+        try:
+            menu.tk_popup(ev.x_root, ev.y_root)
+        finally:
+            menu.grab_release()
+
+    def _vider_cellule(self, iid, nom):
+        self.plan.cols[nom][int(iid)] = None
+        self.arbre.set(iid, nom, "")
+
+    def _coller_depuis_selection(self):
+        """Ctrl+V dans le tableau : colle à partir de la ligne sélectionnée, dans la colonne de la réponse choisie (liste « Réponse »)."""
+        from tkinter import messagebox
+        if self.plan is None:
+            return "break"
+        sel = self.arbre.selection()
+        nom = self.v_edit.get()
+        if not sel or nom not in self.plan.reponses:
+            messagebox.showinfo(TITRE, "Sélectionner d'abord une ligne du tableau et choisir la réponse concernée (liste « Réponse »), "
+                                       "ou utiliser le clic droit sur une cellule de réponse.")
+            return "break"
+        self._coller_grille(sel[0], nom)
+        return "break"
+
+    def _coller_grille(self, iid, nom, texte=None):
+        """Colle des valeurs (une colonne ou un bloc de cellules copié depuis un tableur) à partir de la ligne iid et de la réponse nom ;
+        les colonnes suivantes vont aux réponses suivantes du plan, les lignes suivantes aux essais suivants (dans l'ordre affiché)."""
+        from tkinter import messagebox
+        if texte is None:
+            try:
+                texte = self.app.root.clipboard_get()
+            except Exception:
+                messagebox.showinfo(TITRE, "Le presse-papiers ne contient pas de texte.")
+                return False
+        lignes = [l for l in texte.replace("\r", "").split("\n")]
+        while lignes and not lignes[-1].strip():
+            lignes.pop()
+        if not lignes:
+            return False
+        rangees = [re.split(r"\t|;", l) if ("\t" in l or ";" in l) else [l] for l in lignes]
+        reps = self.plan.reponses
+        enfants = list(self.arbre.get_children())
+        r0, c0 = enfants.index(iid), reps.index(nom)
+        if r0 + len(rangees) > len(enfants):
+            messagebox.showerror(TITRE, f"Trop de lignes : {len(rangees)} valeur(s) collée(s) à partir de la ligne sélectionnée, "
+                                        f"mais il ne reste que {len(enfants) - r0} essai(s) dans le tableau.")
+            return False
+        largeur = max(len(r) for r in rangees)
+        if c0 + largeur > len(reps):
+            messagebox.showerror(TITRE, f"Trop de colonnes : {largeur} colonne(s) collée(s) à partir de « {nom} », "
+                                        f"mais il ne reste que {len(reps) - c0} réponse(s) dans le plan (« Ajouter… » permet d'en créer).")
+            return False
+        valeurs = []
+        try:
+            for i, r in enumerate(rangees):
+                valeurs.append([convertir_reponse(x) for x in r])
+        except ErreurDOE as e:
+            messagebox.showerror(TITRE, f"Ligne {i + 1} du texte collé : {e}")
+            return False
+        for i, r in enumerate(valeurs):
+            for j, v in enumerate(r):
+                rep = reps[c0 + j]
+                self.plan.cols[rep][int(enfants[r0 + i])] = v
+                self.arbre.set(enfants[r0 + i], rep, "" if v is None else fmt_nombre(v, 6))
+        self.maj_formulaires()
+        self.app.statut(f"{len(valeurs)} ligne(s) × {largeur} colonne(s) collée(s).")
+        return True
+
     def _ouvrir_editeur(self, iid, col, nom):
         ttk = self.app.ttk
         a = self.arbre
@@ -1976,10 +2629,30 @@ class Famille:
         def annuler(_e=None):
             fait["ok"] = True
             e.destroy()
+        menu_ouvert = {"oui": False}
+
+        def sortie_focus(_ev):
+            if not menu_ouvert["oui"]:
+                valider(False)
+
+        def coller(_ev=None):
+            """Texte multi-lignes ou multi-colonnes dans le presse-papiers : collage de plusieurs cellules à partir de celle-ci."""
+            try:
+                t = e.clipboard_get()
+            except Exception:
+                return None
+            if "\n" in t.strip() or "\t" in t:
+                fait["ok"] = True
+                e.destroy()
+                self._coller_grille(iid, nom, t)
+                return "break"
+            return None
         e.bind("<Return>", lambda ev: valider(True))
         e.bind("<KP_Enter>", lambda ev: valider(True))
         e.bind("<Escape>", annuler)
-        e.bind("<FocusOut>", lambda ev: valider(False))
+        e.bind("<FocusOut>", sortie_focus)
+        e.bind("<<Paste>>", coller)
+        ajouter_menu_edition(e, avant=lambda: menu_ouvert.update(oui=True), apres=lambda: (menu_ouvert.update(oui=False), e.winfo_exists() and e.focus_set()))
 
     def _reponse_choisie(self):
         from tkinter import messagebox
@@ -2084,6 +2757,8 @@ class Famille:
                     o["rep"].set(str(deduit["rep"]))
                 if "centres" in deduit and self.cle != "surface":
                     o["centres"].set(str(deduit["centres"]))
+                if "blocs" in deduit and self.cle in ("criblage", "factoriel"):
+                    o["blocs"].set(str(deduit["blocs"]))
                 if "aleatoire" in deduit:
                     o["alea"].set(bool(deduit["aleatoire"]))
                 if self.cle == "factoriel" and "complet" in deduit:
@@ -2095,12 +2770,14 @@ class Famille:
                 lib.append(f"{deduit['rep']} répétition(s)")
             if "centres" in deduit and self.cle != "surface":
                 lib.append(f"{deduit['centres']} point(s) central(aux)")
+            if deduit.get("blocs", 1) > 1:
+                lib.append(f"{deduit['blocs']} blocs")
             if self.cle == "factoriel" and "complet" in deduit:
                 lib.append("plan complet" if deduit["complet"] else "plan fractionnaire (générateurs non retrouvés)")
             if lib:
                 remarques.insert(0, "Options retrouvées dans le fichier : " + ", ".join(lib) + ".")
-            remarques.insert(0, "Plan reconstruit à partir du fichier (sans régénération). Les tableaux d'alias et les informations de construction "
-                                "d'origine ne sont pas disponibles ; l'analyse porte sur les valeurs du fichier.")
+            remarques.insert(0, "Plan reconstruit à partir du fichier (sans régénération) ; Tableaux d'alias & Informations de construction "
+                                "d'origine non disponibles ; l'analyse porte sur les valeurs du fichier.")
         self.afficher_plan()
         self.maj_formulaires()
         self.app.statut(f"Plan importé : réponse(s) {', '.join(noms)}.")
@@ -2126,8 +2803,8 @@ class Famille:
             corps = f"<h2>{html.escape(p.titre)}</h2>\n" + tableau_html(cols, rows, entetes=cols, libre=True)
             texte = table_texte(cols, rows, libre=True)
             forme = copier_presse_papiers(racine, texte, document_html(corps))
-            self.app.statut("Plan copié avec un vrai tableau : Ctrl+V dans Writer." if forme == "html" else
-                            "Plan copié en texte (pour un vrai tableau dans Writer : sudo apt install xclip).")
+            self.app.statut("Plan copié avec un Tableau : Ctrl+V dans Writer." if forme == "html" else
+                            "Plan copié en texte (pour un tableau dans Writer : sudo apt install xclip).")
 
     def exporter(self):
         from tkinter import messagebox
@@ -2162,9 +2839,8 @@ class Famille:
             self.cb_rep_a.grid(row=0, column=1, sticky="w")
             ttk.Label(cad, text="Modèle").grid(row=0, column=2, padx=(14, 4), sticky="e")
             ttk.Combobox(cad, textvariable=self.v_modele, state="readonly", width=40, values=[l for l, _ in MODELES[self.cle]]).grid(row=0, column=3, sticky="w")
-            ttk.Checkbutton(cad, text="Réduire le modèle (élimination des termes non significatifs)", variable=self.v_reduire).grid(row=1, column=0, columnspan=3, sticky="w", padx=6)
-            ttk.Label(cad, text="Seuil de sortie (α)").grid(row=1, column=3, sticky="w", padx=(14, 0))
-            ttk.Entry(cad, textvariable=self.v_aout, width=7).grid(row=1, column=3, sticky="e")
+            ttk.Checkbutton(cad, text="Réduire le modèle (élimination pas à pas des termes dont la p-value dépasse le risque α indiqué en haut de la fenêtre)",
+                            variable=self.v_reduire).grid(row=1, column=0, columnspan=4, sticky="w", padx=6)
             if self.cle == "melange":
                 ttk.Checkbutton(cad, text="Utiliser les pseudo-composants (bornes inférieures retranchées)", variable=self.v_pseudo).grid(row=2, column=0, columnspan=4, sticky="w", padx=6)
         ttk.Button(cad, text="Analyser", command=self.analyser).grid(row=3, column=0, padx=6, pady=6, sticky="w")
@@ -2177,9 +2853,9 @@ class Famille:
         if r not in self.plan.reponses:
             raise ErreurDOE("Choisir une réponse.")
         if self.plan.nb_renseignes(r) < 2:
-            raise ErreurDOE(f"La réponse « {r} » doit être renseignée pour au moins deux essais.")
+            raise ErreurDOE(f"La réponse « {r} » doit être renseignée pour au moins 2 essais.")
         p = {"reponse": r, "modele": code_de(self.v_modele.get(), MODELES[self.cle]), "reduire": bool(self.v_reduire.get()),
-             "alpha_sortie": lire_alpha(self.v_aout.get())}
+             "alpha_sortie": self.app._alpha()}
         if self.cle == "melange":
             p["pseudo"] = bool(self.v_pseudo.get())
         return p
@@ -2259,13 +2935,14 @@ class Famille:
         ttk.Label(self.frm_axes, text="Type").grid(row=0, column=4, sticky="e", padx=4)
         ttk.Combobox(self.frm_axes, textvariable=self.v_graphe, state="readonly", width=18, values=[l for l, _ in TYPES_GRAPHE]).grid(row=0, column=5, padx=3)
         if len(noms) > 2:
-            ttk.Label(self.frm_axes, text="Valeurs des autres facteurs (vide = centre du domaine) :").grid(row=1, column=0, columnspan=6, sticky="w", pady=(6, 2))
+            ttk.Label(self.frm_axes, text="Valeurs des autres facteurs (vide = centre du domaine ; facteur qualitatif : niveau à fixer) :").grid(row=1, column=0, columnspan=6, sticky="w", pady=(6, 2))
             for j, f in enumerate(p.facteurs):
                 n = f["nom"]
                 self.fixes_vars[n] = self.app.tk.StringVar()
                 ttk.Label(self.frm_axes, text=n).grid(row=2 + j // 4 * 2, column=j % 4 * 1 if False else j % 4, sticky="w", padx=4)
                 if f.get("type") == "cat":
-                    w = ttk.Combobox(self.frm_axes, textvariable=self.fixes_vars[n], state="readonly", width=12, values=[""] + list(f["niveaux"]))
+                    self.fixes_vars[n].set(str(f["niveaux"][0]))
+                    w = ttk.Combobox(self.frm_axes, textvariable=self.fixes_vars[n], state="readonly", width=12, values=[str(x) for x in f["niveaux"]])
                 else:
                     w = ttk.Entry(self.frm_axes, textvariable=self.fixes_vars[n], width=12)
                 w.grid(row=3 + j // 4 * 2, column=j % 4, sticky="w", padx=4)
@@ -2277,9 +2954,11 @@ class Famille:
             fixes = {}
             for n, v in self.fixes_vars.items():
                 t = v.get().strip()
+                f = next(f for f in self.plan.facteurs if f["nom"] == n)
+                if not t and f.get("type") == "cat" and f.get("niveaux"):
+                    t = str(f["niveaux"][0])            # un facteur qualitatif n'a pas de « centre » : premier niveau par défaut
                 if not t:
                     continue
-                f = next(f for f in self.plan.facteurs if f["nom"] == n)
                 fixes[n] = t if f.get("type") == "cat" else lire_nombre(t, f"la valeur de « {n} »")
             p["fixes"] = fixes
             if self.cle == "melange":
@@ -2292,7 +2971,10 @@ class Famille:
                 p["composants_axes"] = [noms.index(c) + 1 for c in ch]
             else:
                 if not self.v_ax.get() or not self.v_ay.get() or self.v_ax.get() == self.v_ay.get():
-                    raise ErreurDOE("Choisir deux facteurs quantitatifs différents pour les axes.")
+                    if sum(1 for f in self.plan.facteurs if f.get("type", "num") == "num") < 2:
+                        raise ErreurDOE("Ce graphique exige au moins deux facteurs quantitatifs pour les axes : les facteurs qualitatifs "
+                                        "ne peuvent pas être représentés sur un axe (ils se fixent à un niveau).")
+                    raise ErreurDOE("Choisir 2 facteurs quantitatifs différents pour les axes.")
                 p.update({"axe_x": self.v_ax.get(), "axe_y": self.v_ay.get(), "type": code_de(self.v_graphe.get(), TYPES_GRAPHE)})
         except ErreurDOE as e:
             messagebox.showerror(TITRE, str(e))
@@ -2475,7 +3157,7 @@ class Famille:
                 if not o["use"].get():
                     continue
                 if self.plan.nb_renseignes(r) < 2:
-                    raise ErreurDOE(f"La réponse « {r} » doit être renseignée pour au moins deux essais.")
+                    raise ErreurDOE(f"La réponse « {r} » doit être renseignée pour au moins 2 essais.")
                 d = {"nom": r, "but": code_de(o["but"].get(), BUTS)}
                 for k in ("inf", "cible", "sup"):
                     v = lire_nombre(o[k].get(), f"{k} de « {r} »")
@@ -2495,7 +3177,7 @@ class Famille:
         self.app.lancer(self.zones["optimisation"], "optimisation", base)
 
     def _params_modele_sans_reponse(self):
-        p = {"modele": code_de(self.v_modele.get(), MODELES[self.cle]), "reduire": bool(self.v_reduire.get()), "alpha_sortie": lire_alpha(self.v_aout.get())}
+        p = {"modele": code_de(self.v_modele.get(), MODELES[self.cle]), "reduire": bool(self.v_reduire.get()), "alpha_sortie": self.app._alpha()}
         if self.cle == "melange":
             p["pseudo"] = bool(self.v_pseudo.get())
         return p
@@ -2558,35 +3240,66 @@ TEXTE_AIDE = """\
 Démarche Générale :
 Chaque famille de plans suit les mêmes étapes, dans les sous-onglets :
   1. Plan : définir les facteurs, choisir les options, générer la matrice d'essais, puis saisir les réponses mesurées
-     (double-clic dans une cellule marquée ✎, ou « Saisir ou coller des réponses… »).
+     (double-clic dans une cellule marquée ✎, ou « Saisir ou coller des réponses… »). Des valeurs copiées depuis un tableur se collent aussi
+     directement dans le tableau : clic droit sur une cellule de réponse, « Coller à partir de cette cellule » (une colonne ou un bloc de cellules),
+     ou Ctrl+V après avoir sélectionné une ligne et choisi la réponse ; dans la fenêtre de saisie, clic droit ou bouton « Coller ».
      Un plan exporté en CSV puis complété dans un tableur se réintègre par « Importer un plan complété… » (rattachement par ordre standard ;
-     le plan doit d'abord être régénéré avec les mêmes facteurs et la même valeur d'initialisation).
-  2. Analyse : choisir la réponse et le modèle ; le programme fournit l'ANOVA, les effets, les graphiques,
-     les équations et le diagnostic des résidus.
+     le plan doit d'abord être régénéré avec les mêmes facteurs et la même graine).
+  2. Analyse : choisir la réponse et le modèle ; le programme fournit l'ANOVA, les effets, les graphiques, les équations et le diagnostic des résidus.
   3. Graphiques du modèle (factoriel, surface, mélange) : lignes de niveau, surface 3D ou diagramme ternaire.
   4. Prévision et optimisation : prévision avec intervalles, puis recherche des réglages optimaux.
-Chaque résultat se copie vers Writer (vrais tableaux) ou Calc (cellules séparées) par les boutons « Copier… » placés au-dessus.
+Chaque résultat se copie vers Writer (tableaux) ou Calc (cellules) par les boutons « Copier… » placés au-dessus.
+
 
 Familles :
   Criblage : repérer les facteurs influents avec un minimum d'essais (Plackett-Burman ou fractions à 2 niveaux).
   Factoriel : plans complets ou fractionnaires à 2 niveaux (générateurs, résolution et structure d'alias affichées),
      analyse des effets et interactions, réduction du modèle, prévision et optimisation.
-  Taguchi : tableaux orthogonaux, rapport signal/bruit, effets des niveaux, contributions, niveaux optimaux
-     et intervalle de confirmation.
+  Taguchi : tableaux orthogonaux, rapport signal/bruit, effets des niveaux, contributions, niveaux optimaux et intervalle de confirmation.
   Surface : plans composites centrés et Box-Behnken, modèle du second degré, point stationnaire, optimisation.
   Mélange : composants dont la somme vaut 1, modèles de Scheffé, diagramme ternaire, optimisation.
 
+
 Saisie des Nombres :
-  La virgule et le point sont acceptés comme séparateur décimal. Dans un plan de Taguchi, les niveaux d'un facteur
-  sont séparés par des points-virgules.
+  La virgule et le point sont acceptés comme séparateur décimal. Dans un plan de Taguchi, les niveaux d'un facteur sont séparés par des points-virgules.
+
 
 Plan Aléatoire :
-  L'ordre d'exécution est aléatoire par défaut. Une valeur d'initialisation permet de reproduire le même ordre.
+  L'ordre d'exécution est aléatoire par défaut, pour éviter qu'un facteur parasite qui dérive dans le temps (usure, température, opérateur…)
+  ne se confonde avec l'effet d'un facteur étudié.
+
+
+Blocs (criblage fractionnaire et factoriel) :
+  Quand tous les essais ne peuvent pas être réalisés dans des conditions identiques (jours, lots de matière, opérateurs, machines…), on les répartit
+  en blocs. Un bloc n'est pas un facteur : c'est une source de variation que l'on isole, sans chercher à en étudier l'effet.
+  La colonne « Bloc » du plan indique le bloc de chaque essai ; les essais d'un même bloc sont exécutés ensemble (l'aléatoire joue à l'intérieur de chaque bloc).
+  - Avec des répétitions, si le nombre de blocs divise le nombre de répétitions, chaque bloc contient une ou plusieurs répétitions complètes du plan
+    (par exemple 2 répétitions en 2 blocs : une répétition par bloc) ; aucun effet n'est alors confondu avec les blocs.
+  - Si le nombre de blocs est un multiple du nombre de répétitions (par exemple 1 répétition en 2 ou 4 blocs), chaque répétition est découpée en blocs
+    (puissance de 2) : le programme confond les blocs avec des interactions d'ordre élevé, peu probables, pour que les effets principaux et les
+    interactions simples restent estimables ; les effets confondus sont rappelés dans la description du plan.
+  - Les points centraux sont répartis entre les blocs.
+  Dans l'analyse, le bloc est pris en compte dans le modèle et dans l'ANOVA, toujours conservé lors de la réduction du modèle, mais il n'apparaît
+  ni dans les diagrammes (Pareto, effets) ni comme facteur ; l'équation est donnée en moyenne sur les blocs, puis bloc par bloc.
+  Les blocs ne sont pas proposés pour Plackett-Burman, Taguchi, surface et mélange.
+
+
+Risque α et réduction du modèle :
+  Le risque α indiqué en haut de la fenêtre est unique : il s'applique aux tests, aux intervalles et au seuil de la réduction du modèle
+  (la case « Réduire le modèle » est présente dans les analyses de criblage, factoriel, surface et mélange).
+
+
+Graine :
+  La graine est un nombre entier qui initialise le tirage au hasard de l'ordre d'exécution.
+  Avec la même graine, les mêmes facteurs et les mêmes options, on obtient toujours exactement le même plan, dans le même ordre :
+  c'est ce qui permet de régénérer un plan identique, par exemple avant d'importer un plan exporté puis complété.
+  Sans graine (champ vide), un ordre différent est tiré à chaque génération. La valeur choisie n'a aucune importance en elle-même :
+  aucune graine n'est meilleure qu'une autre ; il suffit de la noter pour pouvoir refaire le même plan.
+
 
 Rapport & Projet :
-  Chaque résultat calculé est ajouté au rapport. L'onglet Rapport permet de choisir les résultats à inclure et
-  d'exporter un document HTML. Le projet complet (plans, réponses et résultats) s'enregistre dans un fichier
-  « .doeproj » et peut être rouvert plus tard.
+  Chaque résultat calculé est ajouté au rapport. L'onglet Rapport permet de choisir les résultats à inclure et d'exporter un rapport PDF. 
+  Le projet complet (plans, réponses et résultats) s'enregistre dans un fichier « .proj » et peut être rouvert plus tard.
 """
 
 
@@ -2607,7 +3320,7 @@ class EcranAccueil:
             pass
         tk.Label(cadre, text="DOE", font=("TkDefaultFont", 22, "bold"), foreground="#1f4e8c", background="white").pack()
         tk.Label(cadre, text="Plans d'expériences", font=("TkDefaultFont", 11), background="white").pack(pady=(0, 6))
-        self.lbl = tk.Label(cadre, text="Démarrage…", background="white", foreground="#555555")
+        self.lbl = tk.Label(cadre, text="Chargement...", background="white", foreground="#555555")
         self.lbl.pack(pady=(4, 20))
         self.win.update_idletasks()
         w, h = self.win.winfo_reqwidth(), self.win.winfo_reqheight()
@@ -2630,6 +3343,12 @@ class Application:
         import tkinter as tk
         from tkinter import ttk
         self.tk, self.ttk = tk, ttk
+        if EST_WINDOWS:
+            try:                                           # texte net sur les écrans à échelle > 100 %
+                import ctypes
+                ctypes.windll.shcore.SetProcessDpiAwareness(1)
+            except Exception:
+                pass
         self.root = tk.Tk()
         self.root.withdraw()
         self.root.title(TITRE)
@@ -2642,7 +3361,7 @@ class Application:
         accueil = EcranAccueil(self.root)
         debut_accueil = time.time()
         ok, msg = verifier_r()
-        accueil.message(msg if not ok else "Préparation de l'interface…")
+        accueil.message(msg if not ok else "Chargement...")
         try:
             style = ttk.Style()
             if "clam" in style.theme_names():
@@ -2661,6 +3380,11 @@ class Application:
         h = min(820, self.root.winfo_screenheight() - 90)
         self.root.geometry(f"{w}x{h}+20+20")
         self.root.minsize(900, 560)
+        if EST_WINDOWS:
+            try:
+                self.root.state("zoomed")                  # agrandie au maximum (Windows)
+            except Exception:
+                pass
         while time.time() - debut_accueil < DUREE_ACCUEIL:
             accueil.win.update()
             time.sleep(0.03)
@@ -2801,14 +3525,32 @@ class Application:
         tk, ttk = self.tk, self.ttk
         f = ttk.Frame(self.nb)
         self.nb.add(f, text="Rapport")
-        ttk.Label(f, wraplength=900, justify="left",
-                  text="Chaque résultat calculé est ajouté ici. Cocher (✓) ceux à inclure dans le rapport HTML ; double-clic pour revoir un résultat.").pack(anchor="w", padx=8, pady=(8, 4))
+        ttk.Label(f, wraplength=920, justify="left",
+                  text="Chaque résultat calculé est ajouté ici. Saisir le titre, l'auteur et les conclusions du rapport, cocher (✓) les résultats à inclure dans le rapport PDF ; double-clic pour revoir un résultat.").pack(anchor="w", padx=8, pady=(8, 4))
+        cad = ttk.LabelFrame(f, text="Rapport de synthèse PDF")
+        cad.pack(fill="x", padx=8, pady=(0, 6))
+        haut = ttk.Frame(cad)
+        haut.pack(fill="x", padx=6, pady=(6, 2))
+        self.v_rap_titre = tk.StringVar(value="Rapport — plans d'expériences")
+        self.v_rap_auteur = tk.StringVar()
+        ttk.Label(haut, text="Titre").grid(row=0, column=0, sticky="e", padx=4, pady=2)
+        ttk.Entry(haut, textvariable=self.v_rap_titre, width=60).grid(row=0, column=1, sticky="w", pady=2)
+        ttk.Label(haut, text="Auteur").grid(row=1, column=0, sticky="e", padx=4, pady=2)
+        ttk.Entry(haut, textvariable=self.v_rap_auteur, width=40).grid(row=1, column=1, sticky="w", pady=2)
+        ttk.Label(cad, text="Conclusions et commentaires (pour le rapport)").pack(anchor="w", padx=10, pady=(6, 0))
+        cadre_t = ttk.Frame(cad)
+        cadre_t.pack(fill="x", padx=8, pady=(2, 8))
+        self.txt_rap = tk.Text(cadre_t, height=6, wrap="word", undo=True)
+        sy = ttk.Scrollbar(cadre_t, orient="vertical", command=self.txt_rap.yview)
+        self.txt_rap.configure(yscrollcommand=sy.set)
+        sy.pack(side="right", fill="y")
+        self.txt_rap.pack(side="left", fill="x", expand=True)
         barre = ttk.Frame(f)
         barre.pack(fill="x", padx=8, pady=4)
         for t, c in (("Inclure / exclure", self.basculer), ("Revoir", self.revoir), ("Supprimer", self.supprimer_entree), ("Tout vider", self.vider_journal)):
             ttk.Button(barre, text=t, command=c).pack(side="left", padx=(0, 4))
-        ttk.Button(barre, text="Exporter le rapport (HTML)…", command=self.exporter_rapport).pack(side="right")
-        self.arbre_j = ttk.Treeview(f, columns=("inclus", "heure", "famille", "titre"), show="headings", height=14, selectmode="browse")
+        ttk.Button(barre, text="Exporter le rapport (PDF)…", command=self.exporter_rapport).pack(side="right")
+        self.arbre_j = ttk.Treeview(f, columns=("inclus", "heure", "famille", "titre"), show="headings", height=8, selectmode="browse")
         for c, t, w in (("inclus", "Inclus", 60), ("heure", "Date et heure", 150), ("famille", "Famille", 120), ("titre", "Résultat", 600)):
             self.arbre_j.heading(c, text=t)
             self.arbre_j.column(c, width=w, anchor="center" if c == "inclus" else "w")
@@ -2817,6 +3559,8 @@ class Application:
         self.arbre_j.bind("<space>", lambda e: self.basculer())
 
     def ajouter_journal(self, fam, zone, res):
+        if zone is not None:
+            res.zone_nom = zone.nom                   # enregistré dans le projet : permet de réafficher le résultat dans son sous-onglet
         e = EntreeJournal(fam, zone, res)
         self.journal.append(e)
         self._rafraichir_journal()
@@ -2865,6 +3609,15 @@ class Application:
             self.journal.clear()
             self._rafraichir_journal()
 
+    def _meta_rapport(self):
+        return {"titre": self.v_rap_titre.get().strip(), "auteur": self.v_rap_auteur.get().strip(), "conclusion": self.txt_rap.get("1.0", "end").strip()}
+
+    def _fixer_meta_rapport(self, meta):
+        self.v_rap_titre.set(meta.get("rapport_titre") or "Rapport — plans d'expériences")
+        self.v_rap_auteur.set(meta.get("rapport_auteur") or "")
+        self.txt_rap.delete("1.0", "end")
+        self.txt_rap.insert("1.0", meta.get("rapport_conclusion") or "")
+
     def exporter_rapport(self):
         from tkinter import messagebox
         inclus = [e for e in self.journal if e.inclus]
@@ -2872,44 +3625,28 @@ class Application:
         if not inclus and not plans:
             messagebox.showinfo(TITRE, "Rien à inclure dans le rapport.")
             return
-        chemin = choisir_fichier_ecriture(self.root, title="Exporter le rapport", defaultextension=".html", filetypes=[("Page HTML", "*.html")],
-                                          initialdir=str(Path.home()), initialfile="rapport_doe.html")
+        ok, msg = verifier_reportlab()
+        if not ok:
+            messagebox.showerror(TITRE, msg)
+            return
+        chemin = choisir_fichier_ecriture(self.root, title="Exporter le rapport PDF", defaultextension=".pdf", filetypes=[("PDF", "*.pdf")],
+                                          initialdir=str(Path.home()), initialfile=f"Rapport_DOE_{datetime.date.today():%Y%m%d}.pdf")
         if not chemin:
             return
-        Path(chemin).write_text(self._html(inclus, plans), encoding="utf-8")
+        entrees = [(e.famille.cle, e.heure, e.res) for e in inclus]
+        self.statut("Création du rapport PDF…")
+        try:
+            generer_pdf(chemin, lambda c: FAMILLES[c]["titre"][3:], plans, entrees, self._meta_rapport())
+        except Exception as e:
+            messagebox.showerror(TITRE, f"Rapport impossible : {type(e).__name__} : {e}")
+            return
         self.statut(f"Rapport exporté : {Path(chemin).name}")
-
-    def _html(self, inclus, plans):
-        esc = html.escape
-        p = ["<!DOCTYPE html><html lang='fr'><head><meta charset='utf-8'><title>Rapport — plans d'expériences</title>",
-             "<style>body{font-family:Arial,sans-serif;max-width:1000px;margin:24px auto;padding:0 16px;color:#222}"
-             "h1{color:#1f4e8c}h2{color:#1f4e8c;border-bottom:2px solid #1f4e8c;padding-bottom:4px;margin-top:36px}"
-             "pre{background:#f6f8fa;padding:10px;overflow-x:auto;font-size:12.5px}img{max-width:100%;border:1px solid #ddd;margin:8px 0}"
-             "table{border-collapse:collapse;font-size:12.5px}td,th{border:1px solid #ccc;padding:3px 8px;text-align:center}th{background:#eef3fa}"
-             ".rem{color:#8a5a00}</style></head><body>",
-             "<h1>Rapport — plans d'expériences</h1>",
-             f"<p>Établi le {datetime.datetime.now().strftime('%d/%m/%Y à %H:%M')}.</p>"]
-        for cle, plan in plans:
-            p.append(f"<h2>Plan — {esc(FAMILLES[cle]['titre'][3:])}</h2><p>{esc(plan.titre)} — {plan.n} essais.</p>")
-            cols = plan.ordre_colonnes()
-            p.append("<table><tr>" + "".join(f"<th>{esc(c)}</th>" for c in cols) + "</tr>")
-            for i in range(plan.n):
-                p.append("<tr>" + "".join(f"<td>{esc(fmt_nombre(plan.cols[c][i], 6)) if plan.cols[c][i] is not None else ''}</td>" for c in cols) + "</tr>")
-            p.append("</table>")
-            if plan.lignes:
-                p.append("<pre>" + esc("\n".join(plan.lignes)) + "</pre>")
-        for e in inclus:
-            r = e.res
-            p.append(f"<h2>{esc(r.titre)}</h2><p><small>{esc(FAMILLES[e.famille.cle]['titre'][3:])} — {esc(e.heure.replace('T', ' '))}</small></p>")
-            p.append("<pre>" + esc(r.texte(titres=False)) + "</pre>")
-            for f in r.figures:
-                try:
-                    b = base64.b64encode(f.read_bytes()).decode("ascii")
-                    p.append(f"<img src='data:image/png;base64,{b}' alt='{esc(f.name)}'>")
-                except OSError:
-                    pass
-        p.append("</body></html>")
-        return "\n".join(p)
+        if boite_dialogue(self.root, TITRE, "Rapport enregistré", ("Ouvrir", "Fermer"), defaut=0,
+                          details=[("Dossier", str(Path(chemin).parent)), ("Fichier", Path(chemin).name)]) == 0:
+            try:
+                ouvrir_fichier(chemin)
+            except Exception:
+                messagebox.showinfo(TITRE, "Ouverture automatique impossible : ouvrir le PDF depuis le gestionnaire de fichiers.")
 
     # ------------------------------------------------------------------ projet
     def _entrees(self):
@@ -2923,11 +3660,12 @@ class Application:
             return
         chemin = choisir_fichier_ecriture(self.root, title="Enregistrer le projet", defaultextension=EXT_PROJET,
                                           filetypes=[("Projet DOE", "*" + EXT_PROJET)], initialdir=str(Path.home()),
-                                          initialfile=Path(self.chemin_projet).name if self.chemin_projet else "projet" + EXT_PROJET)
+                                          initialfile=(Path(self.chemin_projet).stem if self.chemin_projet else "projet") + EXT_PROJET)
         if not chemin:
             return
         try:
-            enregistrer_projet(chemin, plans, self._entrees(), {"alpha": self.v_alpha.get()})
+            enregistrer_projet(chemin, plans, self._entrees(), {"alpha": self.v_alpha.get(), "rapport_titre": self.v_rap_titre.get(),
+                                                                "rapport_auteur": self.v_rap_auteur.get(), "rapport_conclusion": self.txt_rap.get("1.0", "end").strip()})
         except Exception as e:
             messagebox.showerror(TITRE, f"Enregistrement impossible : {e}")
             return
@@ -2936,7 +3674,7 @@ class Application:
 
     def ouvrir(self):
         from tkinter import filedialog, messagebox
-        chemin = filedialog.askopenfilename(parent=self.root, title="Ouvrir un projet", filetypes=[("Projet DOE", "*" + EXT_PROJET), ("Tous les fichiers", "*.*")])
+        chemin = filedialog.askopenfilename(parent=self.root, title="Ouvrir un projet", filetypes=[("Projet DOE", f"*{EXT_PROJET} *{EXT_PROJET_ANCIEN}"), ("Tous les fichiers", "*.*")])
         if not chemin:
             return
         try:
@@ -2947,12 +3685,19 @@ class Application:
         self._vider_tout()
         if meta.get("alpha"):
             self.v_alpha.set(str(meta["alpha"]))
+        self._fixer_meta_rapport(meta)
         for cle, plan in plans.items():
             if cle in self.familles:
                 self.familles[cle].restaurer(plan)
         for cle, heure, res, inclus in entrees:
             if cle in self.familles:
-                self.journal.append(EntreeJournal(self.familles[cle], None, res, heure, inclus))
+                fam = self.familles[cle]
+                zone = fam.zones.get(getattr(res, "zone_nom", "") or res.commande)
+                self.journal.append(EntreeJournal(fam, zone, res, heure, inclus))
+                if zone is not None:                  # le dernier résultat de chaque sous-onglet y est réaffiché
+                    zone.afficher(res)
+                    if res.optimum:
+                        fam.dernier_optimum = res.optimum
         self._rafraichir_journal()
         self.chemin_projet = chemin
         self.statut(f"Projet ouvert : {Path(chemin).name}")
@@ -2965,6 +3710,7 @@ class Application:
             f.maj_formulaires()
         self.journal.clear()
         self._rafraichir_journal()
+        self._fixer_meta_rapport({})
 
     def nouveau(self):
         if (any(f.plan is not None for f in self.familles.values()) or self.journal) and \
@@ -2976,12 +3722,16 @@ class Application:
 
     def quitter(self):
         if any(f.plan is not None for f in self.familles.values()) and \
-                boite_dialogue(self.root, TITRE, "Quitter le programme ? Le travail non enregistré sera perdu.", ("Quitter", "Annuler"), defaut=1) != 0:
+                boite_dialogue(self.root, TITRE, "Quitter le programme ? Le travail ne sera pas enregistré.", ("Quitter", "Annuler"), defaut=1) != 0:
             return
         self.root.destroy()
 
 
 def main():
+    try:
+        import tkinter  # noqa: F401
+    except ImportError:
+        sys.exit("Tkinter est absent : " + ("réinstaller Python en cochant « tcl/tk and IDLE »." if EST_WINDOWS else "sudo apt install -y python3-tk"))
     try:
         app = Application()
     except Exception as e:

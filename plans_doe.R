@@ -50,14 +50,18 @@ verifier_facteurs <- function(facteurs, kmin = 2, kmax = 26, quantitatifs = FALS
 }
 
 # Mise en forme finale : ordre standard, ordre d'exécution (aléatoire ou non), valeurs réelles
-finaliser_plan <- function(codes, types, facteurs, aleatoire, graine) {
+finaliser_plan <- function(codes, types, facteurs, aleatoire, graine, blocs = NULL) {
   codes <- as.matrix(codes)
   n <- nrow(codes)
-  if (isTRUE(aleatoire)) {
-    if (!is.null(graine) && is.finite(graine)) set.seed(as.integer(graine))
-    ord <- sample.int(n)
-  } else ord <- seq_len(n)
-  df <- data.frame(Ordre_standard = seq_len(n), Type_point = types, stringsAsFactors = FALSE)
+  if (isTRUE(aleatoire) && !is.null(graine) && is.finite(graine)) set.seed(as.integer(graine))
+  if (is.null(blocs)) {
+    ord <- if (isTRUE(aleatoire)) sample.int(n) else seq_len(n)
+  } else {      # les essais d'un bloc sont exécutés ensemble ; l'aléatoire joue à l'intérieur de chaque bloc
+    ord <- unlist(lapply(sort(unique(blocs)), function(b) { ix <- which(blocs == b); if (isTRUE(aleatoire)) ix[sample.int(length(ix))] else ix }))
+  }
+  df <- data.frame(Ordre_standard = seq_len(n), stringsAsFactors = FALSE)
+  if (!is.null(blocs)) df$Bloc <- as.integer(blocs)
+  df$Type_point <- types
   for (j in seq_along(facteurs)) df[[facteurs[[j]]$nom]] <- valeur_reelle(facteurs[[j]], codes[, j])
   df <- df[ord, , drop = FALSE]
   df <- cbind(Ordre_essai = seq_len(n), df)
@@ -65,18 +69,102 @@ finaliser_plan <- function(codes, types, facteurs, aleatoire, graine) {
   df
 }
 
-ajouter_repetitions_centres <- function(M, repetitions, points_centraux, facteurs, types_base = "Cube") {
+ajouter_repetitions_centres <- function(M, repetitions, points_centraux, facteurs, types_base = "Cube", blocs_complets = NULL) {
   repetitions <- max(1L, as.integer(repetitions %||% 1))
   points_centraux <- max(0L, as.integer(points_centraux %||% 0))
   codes <- M[rep(seq_len(nrow(M)), repetitions), , drop = FALSE]
   types <- rep(types_base, nrow(codes))
+  blocs <- blocs_complets            # une étiquette de bloc par ligne de M répétée
+  niv_blocs <- sort(unique(blocs))
   if (points_centraux > 0) {
     if (any(vapply(facteurs, function(f) identical(f$type, "cat"), TRUE)))
       stop("Les points centraux exigent des facteurs tous quantitatifs.", call. = FALSE)
     codes <- rbind(codes, matrix(0, points_centraux, ncol(M)))
     types <- c(types, rep("Centre", points_centraux))
+    if (!is.null(blocs)) blocs <- c(blocs, rep_len(niv_blocs, points_centraux))     # points centraux répartis entre les blocs
   }
-  list(codes = codes, types = types)
+  list(codes = codes, types = types, blocs = blocs)
+}
+
+# ---------------------------------------------------------------------------
+#  Blocs : les effets d'ordre élevé sont confondus avec les blocs (méthode des générateurs de blocs)
+# ---------------------------------------------------------------------------
+affecter_blocs <- function(M, nb_blocs, info = NULL) {
+  nb <- max(1L, as.integer(nb_blocs %||% 1))
+  if (nb == 1L) return(NULL)
+  q <- log2(nb)
+  if (abs(q - round(q)) > 1e-9) stop("Le nombre de blocs doit être une puissance de 2 (1, 2, 4, 8, 16…).", call. = FALSE)
+  q <- as.integer(round(q))
+  n <- nrow(M)
+  kb <- if (is.null(info)) as.integer(round(log2(n))) else info$kb
+  k <- ncol(M)
+  if (n %% nb != 0 || n / nb < 2) stop(sprintf("Trop de blocs pour ce plan : %d essais de base répartis en %d blocs.", n, nb), call. = FALSE)
+  classe_min <- function(w) {     # plus petit ordre d'un effet confondu avec le mot w (alias compris)
+    cl <- w
+    if (!is.null(info)) cl <- c(w, bitwXor(w, info$mots_tous))
+    min(vapply(cl, popcount, 1, k = k))
+  }
+  produits <- function(ws) {
+    res <- integer(0)
+    for (s in seq_len(2^length(ws) - 1)) {
+      sel <- which(as.integer(intToBits(s))[seq_along(ws)] == 1)
+      m <- 0L; for (j in sel) m <- bitwXor(m, ws[j])
+      res <- c(res, m)
+    }
+    res
+  }
+  candidats <- seq_len(2^kb - 1)
+  candidats <- candidats[order(-vapply(candidats, popcount, 1, k = kb), candidats)]
+  mots <- integer(0)
+  for (etape in seq_len(q)) {
+    meilleur <- NA_integer_; score_m <- -1
+    for (w in candidats) {
+      pr <- produits(c(mots, w))
+      if (any(pr == 0L) || length(unique(pr)) < length(pr)) next          # mot dépendant des précédents
+      sc <- min(vapply(pr, classe_min, 1))
+      if (sc > score_m) { score_m <- sc; meilleur <- w }
+    }
+    if (is.na(meilleur)) stop("Impossible de former les blocs demandés pour ce plan.", call. = FALSE)
+    mots <- c(mots, meilleur)
+  }
+  confondus <- produits(mots)
+  if (min(vapply(confondus, classe_min, 1)) < 2)
+    stop(sprintf("%d blocs sont trop nombreux pour ce plan : un effet principal serait confondu avec les blocs. Réduire le nombre de blocs ou augmenter le nombre d'essais.", nb), call. = FALSE)
+  bloc <- rep(1L, n)
+  for (j in seq_len(q)) {
+    cols <- which(as.integer(intToBits(mots[j]))[seq_len(kb)] == 1)
+    prod_j <- apply(M[, cols, drop = FALSE], 1, prod)
+    bloc <- bloc + ifelse(prod_j < 0, 1L, 0L) * 2L^(j - 1)
+  }
+  list(blocs = as.integer(bloc), confondus = vapply(sort(confondus), mot_vers_texte, "", k = k), nb = nb)
+}
+
+# Répartition en blocs en tenant compte des répétitions (comme Minitab) :
+#  - le nombre de blocs divise le nombre de répétitions : chaque bloc regroupe une ou plusieurs répétitions complètes (aucun effet confondu) ;
+#  - le nombre de blocs est un multiple du nombre de répétitions : chaque répétition est découpée en blocs (effets d'ordre élevé confondus).
+blocs_du_plan <- function(M, nb_blocs, repetitions, info = NULL) {
+  nb <- max(1L, as.integer(nb_blocs %||% 1)); r <- max(1L, as.integer(repetitions %||% 1))
+  if (nb == 1L) return(NULL)
+  n <- nrow(M)
+  if (r %% nb == 0L) {
+    par_bloc <- r %/% nb
+    return(list(blocs = rep(as.integer(ceiling(seq_len(r) / par_bloc)), each = n), confondus = character(0), mode = "repetitions", par_bloc = par_bloc))
+  }
+  if (nb %% r == 0L) {
+    m <- nb %/% r
+    b1 <- affecter_blocs(M, m, info)
+    return(list(blocs = unlist(lapply(seq_len(r), function(i) (i - 1L) * m + b1$blocs)), confondus = b1$confondus, mode = "decoupage", par_rep = m))
+  }
+  stop(sprintf("Avec %d répétition(s), le nombre de blocs doit diviser le nombre de répétitions (une ou plusieurs répétitions complètes par bloc) ou en être un multiple (chaque répétition découpée en blocs).", r), call. = FALSE)
+}
+
+texte_blocs <- function(bl, nb) {
+  if (bl$mode == "repetitions")
+    sprintf("Blocs : %d — chaque bloc contient %s du plan : aucun effet n'est confondu avec les blocs. Les essais d'un même bloc sont exécutés ensemble.",
+            nb, if (bl$par_bloc == 1) "une répétition complète" else sprintf("%d répétitions complètes", bl$par_bloc))
+  else
+    sprintf("Blocs : %d — chaque répétition est découpée en %d blocs ; effets confondus avec les blocs : %s. Les essais d'un même bloc sont exécutés ensemble.",
+            nb, bl$par_rep, paste(bl$confondus, collapse = ", "))
 }
 
 # ---------------------------------------------------------------------------
@@ -206,7 +294,7 @@ plan_criblage <- function(par) {
   noms <- verifier_facteurs(facteurs, 2, 31)
   k <- length(facteurs)
   methode <- par$methode %||% "pb"
-  lignes <- character(0); tables <- list(); avert <- character(0); meta <- list()
+  lignes <- character(0); tables <- list(); avert <- character(0); meta <- list(); info <- NULL
   if (methode == "pb") {
     n <- as.integer(par$nb_essais %||% 0)
     if (n == 0) n <- TAILLES_PB[which(TAILLES_PB - 1 >= k)[1]]
@@ -229,12 +317,20 @@ plan_criblage <- function(par) {
     tables[["Structure_des_alias"]] <- list(Alias = structure_alias(info))
     meta$methode <- "fraction"; meta$resolution <- romain(info$resolution); meta$generateurs <- as.list(gens)
   }
-  ar <- ajouter_repetitions_centres(M, par$repetitions, par$points_centraux, facteurs)
-  plan <- finaliser_plan(ar$codes, ar$types, facteurs, par$aleatoire, par$graine)
+  nb_blocs <- as.integer(par$blocs %||% 1)
+  bl <- NULL
+  if (nb_blocs > 1) {
+    if (methode == "pb") stop("Les blocs ne sont pas disponibles pour un plan de Plackett-Burman : choisir une fraction 2^(k−p) ou mettre le nombre de blocs à 1.", call. = FALSE)
+    bl <- blocs_du_plan(M, nb_blocs, par$repetitions, info)
+    meta$blocs <- nb_blocs
+  }
+  ar <- ajouter_repetitions_centres(M, par$repetitions, par$points_centraux, facteurs, blocs_complets = bl$blocs)
+  plan <- finaliser_plan(ar$codes, ar$types, facteurs, par$aleatoire, par$graine, ar$blocs)
+  if (!is.null(bl)) lignes <- c(lignes, texte_blocs(bl, nb_blocs))
   lignes <- c(sprintf("%s", titre), sprintf("Facteurs : %d — essais : %d (répétitions : %d, points centraux : %d).", k, nrow(plan),
                                            as.integer(par$repetitions %||% 1), as.integer(par$points_centraux %||% 0)),
               paste0("Codes : ", paste(sprintf("%s = %s", LETTERS[seq_len(k)], noms), collapse = " ; ")), lignes)
-  if (isTRUE(par$aleatoire)) lignes <- c(lignes, "Ordre d'exécution : aléatoire (l'ordre standard est conservé dans la colonne « Ordre_standard »).")
+  if (isTRUE(par$aleatoire)) lignes <- c(lignes, if (nb_blocs > 1) "Ordre d'exécution : blocs pris dans l'ordre, essais aléatoires à l'intérieur de chaque bloc (ordre standard conservé dans « Ordre_standard »)." else "Ordre d'exécution : aléatoire (l'ordre standard est conservé dans la colonne « Ordre_standard »).")
   meta$famille <- "criblage"
   list(titre = titre, lignes = lignes, tables = tables, plan = plan, meta = meta)
 }
@@ -265,8 +361,15 @@ plan_factoriel <- function(par) {
     tables[["Structure_des_alias"]] <- list(Alias = structure_alias(info))
     meta$resolution <- romain(info$resolution); meta$generateurs <- as.list(gens)
   }
-  ar <- ajouter_repetitions_centres(M, par$repetitions, par$points_centraux, facteurs)
-  plan <- finaliser_plan(ar$codes, ar$types, facteurs, par$aleatoire, par$graine)
+  nb_blocs <- as.integer(par$blocs %||% 1)
+  bl <- NULL
+  if (nb_blocs > 1) {
+    bl <- blocs_du_plan(M, nb_blocs, par$repetitions, if (type == "complet") NULL else info)
+    meta$blocs <- nb_blocs
+  }
+  ar <- ajouter_repetitions_centres(M, par$repetitions, par$points_centraux, facteurs, blocs_complets = bl$blocs)
+  plan <- finaliser_plan(ar$codes, ar$types, facteurs, par$aleatoire, par$graine, ar$blocs)
+  if (!is.null(bl)) lignes <- c(lignes, texte_blocs(bl, nb_blocs))
   lignes <- c(titre, sprintf("Facteurs : %d — essais : %d (répétitions : %d, points centraux : %d).", k, nrow(plan),
                              as.integer(par$repetitions %||% 1), as.integer(par$points_centraux %||% 0)),
               paste0("Codes : ", paste(sprintf("%s = %s", LETTERS[seq_len(k)], noms), collapse = " ; ")), lignes)
