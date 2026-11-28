@@ -37,7 +37,7 @@ fig_pareto <- function(dossier, nom, labels, valeurs, seuil, titre, xlab, ech, l
   wl <- max(graphics::strwidth(lab, units = "inches", cex = 0.9)) + 0.25
   graphics::par(mai = c(0.9, min(wl, 4), 0.8, 0.4))
   xmax <- max(c(v, seuil), na.rm = TRUE) * 1.12
-  cols <- ifelse(v > seuil, COL_ROUGE, COL_BLEU)
+  cols <- ifelse(v > seuil, COL_VERT, COL_BLEU)          # effets significatifs en vert
   graphics::barplot(rev(v), horiz = TRUE, names.arg = rev(lab), las = 1, col = rev(cols), border = NA, xlim = c(0, xmax), cex.names = 0.9, xlab = xlab)
   graphics::abline(v = seuil, col = COL_ROUGE, lty = 2, lwd = 2)
   graphics::title(main = titre, cex.main = 1.1)
@@ -119,6 +119,60 @@ fig_interactions <- function(ctx, y, mod, nom, signif_labels = character(0)) {
   nom
 }
 y_nom <- function(ctx, y) { for (r in ctx$reps) if (identical(ctx$plan[[r]], y)) return(r); "la réponse" }
+
+# Plans à niveaux multiples : moyennes de la réponse à chacun des niveaux de chaque facteur
+fig_effets_principaux_3n <- function(ctx, y, B, nom) {
+  X <- B$X; ok <- !is.na(y); k <- ctx$k
+  moy <- mean(y[ok])
+  dims <- grille_panneaux(k)
+  ouvrir_png(ctx$dossier, nom, ctx$ech, 900, if (dims[1] > 2) 700 else 600)
+  op <- graphics::par(no.readonly = TRUE); on.exit({ graphics::par(op); fermer_png() })
+  graphics::par(mfrow = dims, mar = c(4, 3.5, 2.5, 0.8), oma = c(0, 1.5, 2, 0))
+  niv <- lapply(seq_len(k), function(j) sort(unique(round(X[ok, j], 6))))
+  mo <- lapply(seq_len(k), function(j) vapply(niv[[j]], function(v) mean(y[ok & abs(X[, j] - v) < 1e-6]), 1))
+  yl <- range(unlist(mo), na.rm = TRUE); yl <- yl + c(-0.08, 0.08) * max(diff(yl), 1e-9)
+  for (j in seq_len(k)) {
+    graphics::plot(niv[[j]], mo[[j]], type = "b", pch = 19, lwd = 2, col = COL_BLEU, xlim = c(-1.3, 1.3), ylim = yl, xaxt = "n", xlab = "", ylab = if ((j - 1) %% dims[2] == 0) "Moyenne" else "", main = ctx$noms[j], cex.main = 1)
+    graphics::axis(1, at = niv[[j]], labels = vapply(niv[[j]], function(v) etiquette_niveau(ctx, j, v), ""))
+    graphics::abline(h = moy, lty = 2, col = COL_GRIS)
+    graphics::box(col = COL_GRIS)
+  }
+  graphics::mtext(sprintf("Effets principaux sur %s (moyennes des essais à chaque niveau)", B$reponse), outer = TRUE, font = 2, cex = 1)
+  nom
+}
+
+# Interactions : une courbe par niveau du second facteur ; paires les plus fortes du modèle (sinon les premières paires)
+fig_interactions_3n <- function(ctx, y, mod, nom) {
+  X <- coder_matrice(ctx, ctx$plan); ok <- !is.na(y); k <- ctx$k
+  if (k < 2) return(NULL)
+  off <- if (mod$intercept) 1L else 0L
+  paires <- list(); cf <- numeric(0)
+  for (i in seq_along(mod$termes)) {
+    t <- mod$termes[[i]]
+    if (is.null(t$special) && is.null(t$fn) && sum(t$expo) == 2 && sum(t$expo > 0) == 2) { paires[[length(paires) + 1]] <- which(t$expo > 0); cf <- c(cf, abs(mod$coef[off + i])) }
+  }
+  if (length(paires)) paires <- paires[order(cf, decreasing = TRUE)] else paires <- lapply(utils::combn(k, 2, simplify = FALSE), identity)
+  paires <- paires[seq_len(min(6, length(paires)))]
+  dims <- grille_panneaux(length(paires))
+  ouvrir_png(ctx$dossier, nom, ctx$ech, 900, if (dims[1] > 2) 700 else 600)
+  op <- graphics::par(no.readonly = TRUE); on.exit({ graphics::par(op); fermer_png() })
+  graphics::par(mfrow = dims, mar = c(4, 3.5, 2.5, 0.8), oma = c(0, 1.5, 2, 0))
+  cols <- c(COL_BLEU, COL_ROUGE, COL_ORANGE)
+  niv <- lapply(seq_len(k), function(j) sort(unique(round(X[ok, j], 6))))
+  cel <- function(a, b, va, vb) { s <- ok & abs(X[, a] - va) < 1e-6 & abs(X[, b] - vb) < 1e-6; if (any(s)) mean(y[s]) else NA }
+  yl <- range(unlist(lapply(paires, function(p) outer(niv[[p[1]]], niv[[p[2]]], Vectorize(function(va, vb) cel(p[1], p[2], va, vb))))), na.rm = TRUE)
+  yl <- yl + c(-0.08, 0.08) * max(diff(yl), 1e-9)
+  for (p in paires) {
+    a <- p[1]; b <- p[2]
+    graphics::plot(NA, xlim = c(-1.3, 1.3), ylim = yl, xaxt = "n", xlab = ctx$noms[a], ylab = "", main = paste(ctx$noms[a], "×", ctx$noms[b]), cex.main = 0.95)
+    graphics::axis(1, at = niv[[a]], labels = vapply(niv[[a]], function(v) etiquette_niveau(ctx, a, v), ""))
+    for (i in seq_along(niv[[b]])) graphics::lines(niv[[a]], vapply(niv[[a]], function(va) cel(a, b, va, niv[[b]][i]), 1), type = "b", pch = 19 - 2 * (i - 1) + 0, lwd = 2, col = cols[(i - 1) %% 3 + 1])
+    graphics::legend("top", legend = paste(ctx$noms[b], "=", vapply(niv[[b]], function(v) etiquette_niveau(ctx, b, v), "")), col = cols[(seq_along(niv[[b]]) - 1) %% 3 + 1], lty = 1, pch = 19, bty = "n", cex = 0.75)
+    graphics::box(col = COL_GRIS)
+  }
+  graphics::mtext(sprintf("Interactions sur %s (moyennes des essais)", y_nom(ctx, y)), outer = TRUE, font = 2, cex = 1)
+  nom
+}
 
 fig_cube <- function(ctx, y, nom) {
   X <- coder_matrice(ctx, ctx$plan); ok <- !is.na(y)

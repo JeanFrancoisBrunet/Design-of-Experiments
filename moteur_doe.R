@@ -48,7 +48,8 @@ charger_contexte <- function(dossier, par) {
     b <- as.character(plan[["Bloc"]])
     if (!any(is.na(b)) && length(unique(b)) > 1) blocs <- b
   }
-  ctx <- list(plan = plan, fac = fac, noms = noms, k = length(noms), famille = famille, reps = reps, meta = meta, blocs = blocs,
+  nbniv <- vapply(fac, function(f) as.integer(f$nb_niveaux %||% 2), 1L)
+  ctx <- list(nbniv = nbniv, trois = famille == "factoriel" && any(nbniv == 3L), plan = plan, fac = fac, noms = noms, k = length(noms), famille = famille, reps = reps, meta = meta, blocs = blocs,
               ech = as.numeric(par$echelle %||% 1), alpha = as.numeric(par$alpha_test %||% 0.05), dossier = dossier)
   if (famille == "melange") {
     ctx$L <- vapply(fac, function(f) as.numeric(f$bas %||% 0), 1)
@@ -115,14 +116,18 @@ generer_termes <- function(ctx, modele, courbure = FALSE) {
     }
     return(termes)
   }
-  ordre <- switch(modele, lineaire = 1, interactions = 2, quadratique = 2, ordre1 = 1, ordre2 = 2, ordre3 = 3, ordre4 = 4, ordre5 = 5, 2)
+  ordre <- switch(modele, lineaire = 1, interactions = 2, quadratique = 2, lineaire_carre = 1, ordre1 = 1, ordre2 = 2, ordre3 = 3, ordre4 = 4, ordre5 = 5, 2)
   ordre <- min(ordre, k)
   for (o in seq_len(ordre)) for (c in utils::combn(k, o, simplify = FALSE)) {
     e <- integer(k); e[c] <- 1L
     termes[[length(termes) + 1]] <- mk(e, paste(noms[c], collapse = "*"), nom_groupe_ordre(o))
   }
-  if (modele == "quadratique") for (i in seq_len(k)) { e <- integer(k); e[i] <- 2L
-    termes[[length(termes) + 1]] <- mk(e, paste0(noms[i], "*", noms[i]), "Termes quadratiques") }
+  if (modele %in% c("quadratique", "lineaire_carre")) {
+    sq <- seq_len(k)
+    if (isTRUE(ctx$trois)) sq <- intersect(sq, which(ctx$nbniv == 3L))      # un facteur à 2 niveaux n'a pas de terme quadratique
+    for (i in sq) { e <- integer(k); e[i] <- 2L
+      termes[[length(termes) + 1]] <- mk(e, paste0(noms[i], "*", noms[i]), "Termes quadratiques") }
+  }
   if (courbure) termes[[length(termes) + 1]] <- mk(integer(k), "Courbure (points centraux)", "Courbure", special = "courbure")
   termes
 }
@@ -251,7 +256,7 @@ reduire_modele <- function(ctx, termes, X, y, alpha_out, intercept = TRUE) {
     courant <- mod$termes                               # termes aliasés déjà écartés
     if (mod$df <= 0) {
       # pas d'erreur estimable : sélection par la méthode de Lenth (effets à deux niveaux seulement)
-      if (ctx$famille %in% c("criblage", "factoriel")) {
+      if (ctx$famille %in% c("criblage", "factoriel") && !isTRUE(ctx$trois)) {
         off <- if (intercept) 1L else 0L
         ef <- 2 * mod$coef[(off + 1):mod$p]
         est_court <- vapply(courant, est_hors_effet, TRUE)
@@ -294,7 +299,7 @@ preparer_modele <- function(ctx, reponse, modele, reduire, alpha_out, courbure_a
   ok <- !is.na(y)
   if (any(is.na(X[ok, ]))) stop("Valeurs de facteurs manquantes ou invalides dans le plan.", call. = FALSE)
   if (!is.null(ctx$blocs)) attr(X, "bloc") <- ctx$blocs
-  courbure <- courbure_auto && ctx$famille %in% c("criblage", "factoriel") && any(rowSums(abs(X)) < 1e-9 & ok) && any(rowSums(abs(X)) > 1e-9 & ok) &&
+  courbure <- courbure_auto && ctx$famille %in% c("criblage", "factoriel") && !isTRUE(ctx$trois) && any(rowSums(abs(X)) < 1e-9 & ok) && any(rowSums(abs(X)) > 1e-9 & ok) &&
     !any(vapply(ctx$fac, function(f) identical(f$type, "cat"), TRUE))
   termes <- c(termes_blocs(ctx), generer_termes(ctx, modele, courbure))
   intercept <- ctx$famille != "melange"
@@ -438,7 +443,7 @@ analyser_modele <- function(ctx, par) {
   B <- preparer_modele(ctx, reponse, modele, reduire, alpha_out)
   mod <- B$mod; y <- B$y
   ctx$.Xutil <- B$X[mod$ok, , drop = FALSE]
-  deux <- ctx$famille %in% c("criblage", "factoriel")
+  deux <- ctx$famille %in% c("criblage", "factoriel") && !isTRUE(ctx$trois)
   off <- if (mod$intercept) 1L else 0L
   res <- tableau_resume(mod, y, reponse)
   tables <- list(); lignes <- character(0); avert <- character(0); figures <- character(0)
@@ -449,7 +454,7 @@ analyser_modele <- function(ctx, par) {
 
   # -- résumé
   lignes <- c(lignes, sprintf("Réponse : %s — %d essais renseignés sur %d.", reponse, n, nrow(ctx$plan)))
-  mdl_txt <- c(ordre1 = "effets principaux", ordre2 = "effets principaux et interactions à 2 facteurs", ordre3 = "effets et interactions jusqu'à l'ordre 3",
+  mdl_txt <- c(lineaire_carre = "linéaire et termes quadratiques (carrés)", ordre1 = "effets principaux", ordre2 = "effets principaux et interactions à 2 facteurs", ordre3 = "effets et interactions jusqu'à l'ordre 3",
                ordre4 = "effets et interactions jusqu'à l'ordre 4", ordre5 = "effets et interactions jusqu'à l'ordre 5", lineaire = "modèle linéaire",
                interactions = "linéaire et interactions à 2 facteurs", quadratique = if (ctx$famille == "melange") "quadratique de Scheffé" else "quadratique complet",
                cubique_special = "cubique spécial de Scheffé", cubique = "cubique complet de Scheffé")
@@ -458,6 +463,7 @@ analyser_modele <- function(ctx, par) {
   if (!is.null(ctx$blocs)) lignes <- c(lignes, sprintf("Blocs : %d — les blocs sont une source de variation prise en compte dans le modèle (ce ne sont pas des facteurs) ; les interactions éventuellement confondues avec les blocs ne sont pas estimables.", length(unique(ctx$blocs))))
   if (length(mod$perdus)) avert <- c(avert, sprintf("Termes non estimables (confondus avec d'autres termes du modèle) : %s.", paste(vapply(mod$perdus, function(t) t$label, ""), collapse = ", ")))
   if (ctx$famille == "factoriel" && !is.null(ctx$meta$resolution) && !(ctx$meta$resolution %in% c("complet"))) avert <- c(avert, "Plan fractionnaire : les effets estimés sont confondus avec leurs alias (voir la structure des alias du plan).")
+  if (isTRUE(ctx$trois)) lignes <- c(lignes, "Plan à niveaux multiples : un terme quadratique n'est estimé que pour les facteurs à 3 niveaux.")
   if (ctx$famille == "criblage") avert <- c(avert, "Plan de criblage : à utiliser pour retenir les facteurs influents ; les interactions éventuelles sont confondues avec les effets principaux.")
 
   rm <- list(Indicateur = c("Écart-type résiduel S", "R²", "R² ajusté", "R² prévu", "Degrés de liberté de l'erreur", "Nombre de termes dans le modèle"),
@@ -535,7 +541,7 @@ analyser_modele <- function(ctx, par) {
   }
 
   # -- point stationnaire (surface)
-  if (ctx$famille == "surface" && modele == "quadratique") {
+  if ((ctx$famille == "surface" || (isTRUE(ctx$trois) && all(ctx$nbniv == 3L))) && modele == "quadratique") {
     st <- point_stationnaire(ctx, B)
     if (!is.null(st)) {
       tables[["Point_stationnaire"]] <- st$table
@@ -545,7 +551,17 @@ analyser_modele <- function(ctx, par) {
 
   # -- figures
   ech <- ctx$ech
-  if (ctx$famille %in% c("criblage", "factoriel")) {
+  if (isTRUE(ctx$trois)) {
+    if (mod$df > 0) {
+      tcrit <- stats::qt(1 - alpha / 2, mod$df)
+      pas_bloc <- !vapply(mod$termes, function(t) isTRUE(est_hors_effet(t)), TRUE)
+      figures <- c(figures, fig_pareto(ctx$dossier, "01_pareto.png", labels[pas_bloc], abs(mod$tval[(off + 1):mod$p])[pas_bloc], tcrit, "Diagramme de Pareto des effets standardisés", "|t| du coefficient", ech,
+                                        ligne_lib = sprintf("t critique = %s (α = %s)", fr(tcrit), fr(alpha, 3))))
+    }
+    figures <- c(figures, fig_effets_principaux_3n(ctx, y, B, "03_effets_principaux.png"))
+    fi <- fig_interactions_3n(ctx, y, mod, "04_interactions.png")
+    if (!is.null(fi)) figures <- c(figures, fi)
+  } else if (ctx$famille %in% c("criblage", "factoriel")) {
     if (!is.null(lth)) {
       f <- fig_pareto(ctx$dossier, "01_pareto.png", lab_l, abs(ef[!est_c]), lth$me, "Diagramme de Pareto des effets (méthode de Lenth)", "Effet absolu", ech, ligne_lib = sprintf("Marge d'erreur = %s", fr(lth$me)))
       figures <- c(figures, f)
@@ -553,7 +569,7 @@ analyser_modele <- function(ctx, par) {
     } else if (mod$df > 0) {
       tcrit <- stats::qt(1 - alpha / 2, mod$df)
       ef_t <- abs(mod$tval[(off + 1):mod$p])
-      pas_bloc <- !vapply(mod$termes, function(t) identical(t$special, "bloc"), TRUE)       # les blocs ne sont pas des facteurs : absents du Pareto
+      pas_bloc <- !vapply(mod$termes, function(t) isTRUE(est_hors_effet(t)), TRUE)       # les blocs ne sont pas des facteurs : absents du Pareto
       figures <- c(figures, fig_pareto(ctx$dossier, "01_pareto.png", labels[pas_bloc], ef_t[pas_bloc], tcrit, "Diagramme de Pareto des effets standardisés", "|t| de l'effet", ech,
                                         ligne_lib = sprintf("t critique = %s (α = %s)", fr(tcrit), fr(alpha, 3))))
       est_c <- vapply(mod$termes, est_hors_effet, TRUE)

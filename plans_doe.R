@@ -73,7 +73,7 @@ ajouter_repetitions_centres <- function(M, repetitions, points_centraux, facteur
   repetitions <- max(1L, as.integer(repetitions %||% 1))
   points_centraux <- max(0L, as.integer(points_centraux %||% 0))
   codes <- M[rep(seq_len(nrow(M)), repetitions), , drop = FALSE]
-  types <- rep(types_base, nrow(codes))
+  types <- if (length(types_base) == nrow(M)) rep(types_base, repetitions) else rep(types_base[1], nrow(codes))
   blocs <- blocs_complets            # une étiquette de bloc par ligne de M répétée
   niv_blocs <- sort(unique(blocs))
   if (points_centraux > 0) {
@@ -165,6 +165,42 @@ texte_blocs <- function(bl, nb) {
   else
     sprintf("Blocs : %d — chaque répétition est découpée en %d blocs ; effets confondus avec les blocs : %s. Les essais d'un même bloc sont exécutés ensemble.",
             nb, bl$par_rep, paste(bl$confondus, collapse = ", "))
+}
+
+# ---------------------------------------------------------------------------
+#  Nombre de points centraux (comme « Puissance et effectif de l'échantillon » d'un plan factoriel à 2 niveaux)
+#  Les points centraux fournissent des degrés de liberté pour l'erreur (erreur pure) : ddl = essais aux sommets − paramètres du modèle
+#  + (points centraux − 1). Puissance : test t de l'effet d'un facteur (différence entre moyenne au niveau haut et au niveau bas),
+#  d'erreur type 2σ/√(essais aux sommets) — les points centraux n'interviennent pas dans l'estimation des effets.
+# ---------------------------------------------------------------------------
+puissance_centres <- function(par) {
+  nf <- as.integer(par$essais_cube); p <- as.integer(par$parametres)
+  delta <- as.numeric(par$ecart); sigma <- as.numeric(par$sigma)
+  alpha <- as.numeric(par$alpha %||% 0.05); cible <- as.numeric(par$puissance %||% 0.8)
+  if (!is.finite(nf) || nf < 2) stop("Nombre d'essais aux sommets invalide.", call. = FALSE)
+  if (!is.finite(delta) || delta <= 0) stop("L'effet à détecter doit être strictement positif.", call. = FALSE)
+  if (!is.finite(sigma) || sigma <= 0) stop("L'écart-type doit être strictement positif.", call. = FALSE)
+  if (!is.finite(cible) || cible <= 0 || cible >= 1) stop("La puissance visée doit être comprise entre 0 et 1 (exclus).", call. = FALSE)
+  if (!is.finite(alpha) || alpha <= 0 || alpha >= 1) stop("Le risque α doit être compris entre 0 et 1 (exclus).", call. = FALSE)
+  p <- min(max(p, 1L), nf)
+  nmax <- 30L
+  nc <- seq_len(nmax)
+  ddl <- (nf - p) + (nc - 1L)
+  pw <- rep(NA_real_, nmax)
+  ncp <- delta / (2 * sigma / sqrt(nf))
+  for (i in nc[ddl >= 1]) {
+    tc <- stats::qt(1 - alpha / 2, ddl[i])
+    pw[i] <- 1 - stats::pt(tc, ddl[i], ncp) + stats::pt(-tc, ddl[i], ncp)
+  }
+  ok <- which(!is.na(pw) & pw >= cible)
+  reco <- if (length(ok)) ok[1] else NA_integer_
+  lignes <- c(sprintf("Effet à détecter = %s, écart-type σ = %s, risque α = %s, puissance visée = %s.",
+                      format(delta, decimal.mark = ","), format(sigma, decimal.mark = ","), format(alpha, decimal.mark = ","), format(cible, decimal.mark = ",")),
+              sprintf("Essais aux sommets : %d ; paramètres du modèle : %d (degrés de liberté de l'erreur hors points centraux : %d).", nf, p, nf - p),
+              if (is.na(reco)) sprintf("Aucun nombre de points centraux jusqu'à %d n'atteint la puissance visée : augmenter l'effet à détecter ou la puissance tolérée, réduire σ, ou ajouter des répétitions.", nmax)
+              else sprintf("Nombre minimal de points centraux : %d (puissance %s).", reco, format(round(pw[reco], 4), decimal.mark = ",")))
+  list(ok = TRUE, titre = "Nombre de points centraux", lignes = as.list(lignes), recommande = if (is.na(reco)) NULL else reco,
+       tables = list(Puissance = list(Points_centraux = nc, ddl_erreur = ddl, Puissance = pw)), figures = character(0), avertissements = character(0), conclusion = "", tables_libres = list())
 }
 
 # ---------------------------------------------------------------------------
@@ -341,8 +377,24 @@ plan_factoriel <- function(par) {
   noms <- verifier_facteurs(facteurs, 2, 11)
   k <- length(facteurs)
   type <- par$type %||% "complet"
-  tables <- list(); meta <- list(famille = "factoriel")
-  if (type == "complet") {
+  tables <- list(); meta <- list(famille = "factoriel"); types_base <- "Cube"
+  if (type == "multiniveaux") {
+    if (k > 6) stop("Un plan à niveaux multiples est limité à 6 facteurs.", call. = FALSE)
+    nb <- vapply(facteurs, function(f) as.integer(f$nb_niveaux %||% 2), 1L)
+    if (any(!(nb %in% c(2L, 3L)))) stop("Chaque facteur a 2 ou 3 niveaux.", call. = FALSE)
+    for (j in seq_len(k)) if (nb[j] == 3L && identical(facteurs[[j]]$type, "cat"))
+      stop(sprintf("Le facteur « %s » doit être quantitatif pour avoir 3 niveaux (niveau bas, milieu, haut).", noms[j]), call. = FALSE)
+    if (all(nb == 2L)) stop("Aucun facteur n'a 3 niveaux : cocher « 3 niveaux » pour au moins un facteur, ou choisir le plan complet à 2 niveaux.", call. = FALSE)
+    if (prod(nb) > 729) stop(sprintf("Ce plan compterait %d essais de base : limiter le nombre de facteurs à 3 niveaux (729 essais au plus).", prod(nb)), call. = FALSE)
+    M <- as.matrix(expand.grid(lapply(nb, function(m) if (m == 3L) c(-1, 0, 1) else c(-1, 1))))
+    dimnames(M) <- list(NULL, LETTERS[seq_len(k)])
+    types_base <- ifelse(rowSums(abs(M)) < 1e-9, "Centre", "Cube")
+    forme <- if (all(nb == 3L)) sprintf("3^%d", k) else paste(nb, collapse = " × ")
+    titre <- sprintf("Plan factoriel complet %s — %d essais de base", forme, nrow(M))
+    lignes <- c("Plan factoriel complet à niveaux multiples : tous les effets principaux (linéaires et, pour les facteurs à 3 niveaux, quadratiques) et toutes les interactions sont estimables.",
+                sprintf("Niveaux par facteur : %s (3 niveaux = bas, milieu, haut).", paste(sprintf("%s = %d", noms, nb), collapse = " ; ")))
+    meta$resolution <- "complet"; meta$niveaux <- 3L; meta$nb_niveaux <- as.list(nb)
+  } else if (type == "complet") {
     if (k > 10) stop("Un plan factoriel complet est limité à 10 facteurs.", call. = FALSE)
     M <- base_2niveaux(k); titre <- sprintf("Plan factoriel complet 2^%d — %d essais de base", k, nrow(M))
     lignes <- "Plan de résolution complète : tous les effets principaux et toutes les interactions sont estimables."
@@ -364,10 +416,12 @@ plan_factoriel <- function(par) {
   nb_blocs <- as.integer(par$blocs %||% 1)
   bl <- NULL
   if (nb_blocs > 1) {
-    bl <- blocs_du_plan(M, nb_blocs, par$repetitions, if (type == "complet") NULL else info)
+    if (type == "multiniveaux" && max(1L, as.integer(par$repetitions %||% 1)) %% nb_blocs != 0)
+      stop("Pour un plan à niveaux multiples, les blocs ne sont possibles que si leur nombre divise le nombre de répétitions (chaque bloc contient des répétitions complètes).", call. = FALSE)
+    bl <- blocs_du_plan(M, nb_blocs, par$repetitions, if (type != "fractionnaire") NULL else info)
     meta$blocs <- nb_blocs
   }
-  ar <- ajouter_repetitions_centres(M, par$repetitions, par$points_centraux, facteurs, blocs_complets = bl$blocs)
+  ar <- ajouter_repetitions_centres(M, par$repetitions, par$points_centraux, facteurs, types_base = types_base, blocs_complets = bl$blocs)
   plan <- finaliser_plan(ar$codes, ar$types, facteurs, par$aleatoire, par$graine, ar$blocs)
   if (!is.null(bl)) lignes <- c(lignes, texte_blocs(bl, nb_blocs))
   lignes <- c(titre, sprintf("Facteurs : %d — essais : %d (répétitions : %d, points centraux : %d).", k, nrow(plan),

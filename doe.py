@@ -4,8 +4,7 @@
 #  DOE — Plans d'expériences — Raspberry Pi 5 et Windows
 #  Application de bureau (Tkinter). Les calculs sont délégués à R (cli_doe.R).
 #   1. Plan de criblage (Plackett-Burman, fractions) : repérer les facteurs influents
-#   2. Plans factoriels complets et fractionnaires : matrice, analyse, graphiques, interactions,
-#      optimisation du modèle, prévision
+#   2. Plans factoriels complets et fractionnaires : matrice, analyse, graphiques, interactions, optimisation du modèle, prévision
 #   3. Plans de Taguchi (tableaux orthogonaux, rapport signal/bruit) : mêmes fonctions
 #   4. Plans de surface de réponse (composite centré, Box-Behnken)
 #   5. Plans de mélange (réseau simplexe, centroïde, sommets extrêmes)
@@ -42,7 +41,7 @@ EST_WINDOWS = os.name == "nt"
 # exécutable figé (PyInstaller) : les fichiers R, les icônes et R-portable sont à côté de l'exécutable
 DOSSIER = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
 ONGLET_DEFAUT = "factoriel"          # famille affichée à l'ouverture
-DUREE_ACCUEIL = 4.0          # durée minimale d'affichage de l'écran d'accueil (secondes)
+DUREE_ACCUEIL = 4.0                  # durée minimale d'affichage de l'écran d'accueil (secondes)
 ICONE = DOSSIER / "icons" / "DOE.png"
 SCRIPT_R = DOSSIER / "cli_doe.R"
 FICHIERS_R = ("cli_doe.R", "plans_doe.R", "moteur_doe.R", "graphiques_doe.R", "taguchi_doe.R")
@@ -490,7 +489,7 @@ def document_html(corps):
 
 
 def _copier_html_windows(root, texte, contenu_html):
-    """Presse-papiers Windows : format « HTML Format » (Writer, Word, LibreOffice reçoivent de vrais tableaux) + texte brut. True si réussi."""
+    """Presse-papiers Windows : format « HTML Format » (Writer, Word, LibreOffice reçoivent des tableaux) + texte brut. True si réussi."""
     try:
         import ctypes
         from ctypes import wintypes
@@ -605,7 +604,60 @@ def lire_csv_brut(texte):
     larg = max(len(r) for r in rangees)
     rangees = [r + [""] * (larg - len(r)) for r in rangees]
     noms = [c.strip().strip('"') for c in rangees[0]]
-    return noms, [r for r in rangees[1:] if any(c.strip() for c in r)]
+    rangees = [r for r in rangees[1:] if any(c.strip() for c in r)]
+    return _noms_canoniques(noms, rangees)
+
+
+# Noms usuels (export d'un autre logiciel, tableur) des colonnes gérées par le programme
+_ALIAS_SYSTEME = {"ordrestd": "Ordre_standard", "ordrestandard": "Ordre_standard", "stdorder": "Ordre_standard",
+                  "ordessai": "Ordre_essai", "ordreessai": "Ordre_essai", "ordreexecution": "Ordre_essai", "runorder": "Ordre_essai",
+                  "bloc": "Bloc", "blocs": "Bloc", "block": "Bloc", "blocks": "Bloc",
+                  "typepoint": "Type_point", "typedepoint": "Type_point", "ptcentr": "Type_point", "ptcentral": "Type_point",
+                  "pointcentral": "Type_point", "pointcentraux": "Type_point", "centerpt": "Type_point"}
+_ALIAS_CENTRE_01 = {"ptcentr", "ptcentral", "pointcentral", "pointcentraux", "centerpt"}      # colonne 1/0 : 1 = point du plan, 0 = point central
+
+
+def _cle_nom(nom):
+    import unicodedata
+    s = unicodedata.normalize("NFKD", nom).encode("ascii", "ignore").decode("ascii").lower()
+    return re.sub(r"[^a-z0-9]", "", s)
+
+
+def _noms_canoniques(noms, rangees):
+    """Remplace les noms usuels des colonnes système (OrdreStd, OrdEssai, Blocs, PtCentr…) par ceux du programme ; une colonne 1/0 de
+    points centraux devient « Cube » / « Centre »."""
+    res, pris = list(noms), {n.lower() for n in noms if n}
+    for j, n in enumerate(noms):
+        cle = _cle_nom(n) if n else ""
+        cible = _ALIAS_SYSTEME.get(cle)
+        if not cible or n == cible or cible.lower() in pris - {n.lower()}:
+            continue
+        if cle in _ALIAS_CENTRE_01:
+            vals = {r[j].strip() for r in rangees}
+            if not vals <= {"0", "1"}:
+                continue
+            for r in rangees:
+                r[j] = "Cube" if r[j].strip() == "1" else "Centre"
+        res[j] = cible
+        pris.add(cible.lower())
+    return res, rangees
+
+
+class ErreurPlanDifferent(ErreurDOE):
+    """Le fichier décrit un autre plan que celui affiché (autres facteurs, autres essais) : remplacement possible."""
+
+
+def facteurs_du_fichier(noms, rangees):
+    """Noms des colonnes de facteurs d'un fichier (colonnes placées après les colonnes système, à peu de valeurs différentes)."""
+    systeme = {c.lower() for c in SYSTEME}
+    res, n = [], len(rangees)
+    for j, nom in enumerate(noms):
+        if not nom or nom.lower() in systeme:
+            continue
+        if any(r[j].strip() == "" for r in rangees) or len({r[j].strip() for r in rangees}) > max(3, n // 2):
+            break
+        res.append(nom)
+    return res
 
 
 def ressemble_plan_exporte(p, texte):
@@ -682,7 +734,45 @@ def plan_depuis_csv(famille, noms_facteurs, texte):
         cols = {"Ordre_essai": list(range(1, len(rangees) + 1)), **cols}
     if "Ordre_standard" not in cols:
         cols["Ordre_standard"] = list(range(1, len(rangees) + 1))
-    return Plan(famille, facteurs, cols, {}, "Plan reconstruit depuis un fichier importé", ["Plan reconstruit à partir d'un CSV (construction d'origine inconnue)."])
+    meta = {}
+    multi = detecter_multiniveaux(cols, facteurs, len(rangees)) if famille == "factoriel" else None
+    if multi:
+        for f, m in zip(facteurs, multi):
+            if m == 3:
+                f["nb_niveaux"] = 3
+        meta = {"niveaux": 3, "resolution": "complet", "nb_niveaux": multi}
+    return Plan(famille, facteurs, cols, meta, "Plan reconstruit depuis un fichier importé", ["Plan reconstruit à partir d'un CSV (construction d'origine inconnue)."])
+
+
+def detecter_multiniveaux(cols, facteurs, n):
+    """Nombre de niveaux par facteur si les lignes forment exactement un plan complet à 2 et 3 niveaux (facteurs à 3 niveaux quantitatifs,
+    milieu = centre du domaine ; facteurs qualitatifs à 2 niveaux admis), sinon None."""
+    if not facteurs:
+        return None
+
+    def cle(v):
+        return str(v) if isinstance(v, str) else round(float(v), 9)
+    niv = []
+    for f in facteurs:
+        qual = f.get("type") == "cat" or "niveaux" in f
+        vals = sorted({cle(v) for v in cols[f["nom"]]}, key=str) if qual else sorted({cle(v) for v in cols[f["nom"]]})
+        if qual and len(vals) != 2:
+            return None
+        if len(vals) not in (2, 3):
+            return None
+        if not qual and len(vals) == 3 and abs(vals[1] - (vals[0] + vals[2]) / 2) > 1e-6 * max(1.0, abs(vals[2] - vals[0])):
+            return None
+        niv.append(len(vals))
+    if 3 not in niv:
+        return None
+    combos = {}
+    for i in range(n):
+        k = tuple(cle(cols[f["nom"]][i]) for f in facteurs)
+        combos[k] = combos.get(k, 0) + 1
+    total = 1
+    for m in niv:
+        total *= m
+    return niv if len(combos) == total else None
 
 
 def options_deduites(p):
@@ -690,9 +780,24 @@ def options_deduites(p):
     ordre aléatoire. Retourne un dict (clés absentes si non déterminables)."""
     n = p.n
     noms = p.noms_facteurs
+    d = {}
+    multi = detecter_multiniveaux(p.cols, p.facteurs, n) if p.famille == "factoriel" else None
+    if multi:
+        comptes = {}
+        for i in range(n):
+            cle = tuple(p.cols[f][i] for f in noms)
+            comptes[cle] = comptes.get(cle, 0) + 1
+        d.update({"multi": True, "rep": min(comptes.values()), "centres": 0, "complet": True})
+        if "Bloc" in p.cols:
+            try:
+                d["blocs"] = len({int(v) for v in p.cols["Bloc"]})
+            except (TypeError, ValueError):
+                pass
+        if "Ordre_essai" in p.cols and "Ordre_standard" in p.cols:
+            d["aleatoire"] = list(p.cols["Ordre_essai"]) != list(p.cols["Ordre_standard"])
+        return d
     tp = [str(v).lower() for v in p.cols.get("Type_point", [""] * n)]
     centre = [("cent" in t or "center" in t) for t in tp]
-    d = {}
     nc = sum(centre)
     reste = [i for i in range(n) if not centre[i]]
     comptes = {}
@@ -725,9 +830,13 @@ def importer_plan_csv(p, texte):
     noms, rangees = lire_csv_brut(texte)
     if len(set(n.lower() for n in noms if n)) != len([n for n in noms if n]):
         raise ErreurDOE("Le fichier contient 2 colonnes de même nom.")
-    if len(rangees) != p.n:
-        raise ErreurDOE(f"Le plan compte {p.n} essais, mais le fichier contient {len(rangees)} ligne(s) de données.")
     bas = {n.lower(): j for j, n in enumerate(noms)}
+    if any(f.lower() not in bas for f in p.noms_facteurs) and (any(c.lower() in bas for c in SYSTEME) or any(f.lower() in bas for f in p.noms_facteurs)):
+        ff = facteurs_du_fichier(noms, rangees)
+        if len(ff) >= 2:
+            raise ErreurPlanDifferent("Les facteurs du fichier (" + ", ".join(ff) + ") ne sont pas ceux du plan actuel (" + ", ".join(p.noms_facteurs) + ").")
+    if len(rangees) != p.n:
+        raise ErreurPlanDifferent(f"Le plan actuel compte {p.n} essais, mais le fichier contient {len(rangees)} ligne(s) de données.")
     remarques = []
     cible = None
     for cle, rempl in (("ordre_standard", "Ordre_standard"), ("ordre_essai", "Ordre_essai")):
@@ -738,13 +847,12 @@ def importer_plan_csv(p, texte):
                 raise ErreurDOE(f"La colonne {rempl} du fichier contient une valeur non numérique.")
             pos = {int(float(v)): i for i, v in enumerate(p.cols[rempl])}
             if sorted(cles) != sorted(pos):
-                raise ErreurDOE(f"La colonne {rempl} du fichier ne correspond pas à celle du plan : le fichier vient d'un autre plan "
-                                "(générer le même plan, avec les mêmes facteurs et la même graine, avant d'importer).")
+                raise ErreurPlanDifferent(f"La colonne {rempl} du fichier ne correspond pas à celle du plan actuel : le fichier vient d'un autre plan.")
             cible = [pos[c] for c in cles]
             if rempl == "Ordre_standard" and "ordre_essai" in bas and "Ordre_essai" in p.cols:
                 try:
                     if any(int(float(r[bas["ordre_essai"]].replace(",", "."))) != int(p.cols["Ordre_essai"][cible[k]]) for k, r in enumerate(rangees)):
-                        remarques.append("L'ordre d'exécution du fichier diffère de celui du plan : les lignes ont été rattachées par ordre standard.")
+                        remarques.append("L'ordre d'exécution diffère de celui du plan : les lignes ont été rattachées par ordre standard.")
                 except ValueError:
                     pass
             break
@@ -761,8 +869,7 @@ def importer_plan_csv(p, texte):
                     ecarts.append((k + 2, f, r[j], p.cols[f][cible[k]]))
     if ecarts:
         ex = " ; ".join(f"ligne {l} : {f} = {a} dans le fichier, {fmt_nombre(b) if isinstance(b, float) else b} dans le plan" for l, f, a, b in ecarts[:3])
-        raise ErreurDOE(f"Le fichier ne correspond pas au plan affiché ({len(ecarts)} écart(s) sur les facteurs) : {ex}. "
-                        "Régénérer le même plan (mêmes facteurs et même graine) ou saisir les réponses à la main.")
+        raise ErreurPlanDifferent(f"Le fichier ne correspond pas au plan actuel ({len(ecarts)} écart(s) sur les facteurs) : {ex}.")
     systeme = {c.lower() for c in SYSTEME}
     facteurs = {f.lower() for f in p.noms_facteurs}
     nouveaux = {}
@@ -1319,6 +1426,7 @@ def boite_dialogue(parent, titre, message, boutons=("OK",), defaut=0, details=No
             ttk.Label(grille, text=val, wraplength=440, justify="left").grid(row=r, column=1, sticky="nw", pady=2)
     win.bind("<Escape>", lambda e: fin(len(boutons) - 1))
     win.bind("<Return>", lambda e: fin(defaut))
+    win.bind("<KP_Enter>", lambda e: fin(defaut))
     win.protocol("WM_DELETE_WINDOW", lambda: fin(len(boutons) - 1))
     _placer_fenetre(win, parent)
     win.update()
@@ -1755,6 +1863,14 @@ def ajouter_menu_edition(widget, avant=None, apres=None):
     """Menu contextuel (clic droit) Couper / Copier / Coller / Tout sélectionner pour un champ de saisie ou une zone de texte.
     avant() / apres() sont appelés à l'ouverture et à la fermeture du menu (utile si la perte du focus a un effet)."""
     import tkinter as tk
+    if isinstance(widget, tk.Text):
+        # Entrée du pavé numérique : sous Linux, Tk ne l'associe pas à un saut de ligne dans une zone de texte
+        def retour(_e):
+            if str(widget.cget("state")) == "normal":
+                widget.insert("insert", "\n")
+                widget.see("insert")
+            return "break"
+        widget.bind("<KP_Enter>", retour)
     menu = tk.Menu(widget, tearoff=0)
 
     def agir(evenement):
@@ -1796,6 +1912,80 @@ def ajouter_menu_edition(widget, avant=None, apres=None):
     if sys.platform == "darwin":
         widget.bind("<Button-2>", ouvrir)
     return menu
+
+
+class DialogueCentres:
+    """Calcul du nombre de points centraux nécessaire pour détecter une courbure avec une puissance donnée."""
+
+    def __init__(self, famille, essais_cube, parametres):
+        import tkinter as tk
+        from tkinter import ttk, font as tkfont
+        self.fam = famille
+        self.essais, self.params = essais_cube, parametres
+        self.reco = None
+        self.win = tk.Toplevel(famille.app.root)
+        self.win.title(f"{TITRE} — nombre de points centraux")
+        self.win.transient(famille.app.root)
+        cadre = ttk.Frame(self.win, padding=12)
+        cadre.pack(fill="both", expand=True)
+        ttk.Label(cadre, wraplength=520, justify="left",
+                  text="Les points centraux (tous les facteurs au milieu de leur domaine) fournissent une estimation de l'erreur (erreur pure) quand le plan "
+                       "n'a pas assez d'essais pour la calculer. Indiquer l'effet minimal d'un facteur que l'on veut pouvoir détecter (différence de réponse entre le "
+                       "niveau haut et le niveau bas), l'écart-type attendu de la mesure (σ) et la puissance visée : le programme cherche le plus petit nombre de "
+                       "points centraux suffisant.").pack(anchor="w")
+        g = ttk.Frame(cadre)
+        g.pack(anchor="w", pady=8)
+        self.v_ecart, self.v_sigma, self.v_puiss = tk.StringVar(), tk.StringVar(), tk.StringVar(value="0,80")
+        self.v_alpha = tk.StringVar(value=famille.app.v_alpha.get())
+        for i, (t, v) in enumerate((("Effet à détecter (unité de la réponse)", self.v_ecart), ("Écart-type σ de la mesure", self.v_sigma),
+                                    ("Puissance visée", self.v_puiss), ("Risque α", self.v_alpha))):
+            ttk.Label(g, text=t).grid(row=i, column=0, sticky="e", padx=(0, 6), pady=2)
+            ttk.Entry(g, textvariable=v, width=10).grid(row=i, column=1, sticky="w", pady=2)
+        ttk.Label(cadre, foreground="#555555", wraplength=520, justify="left",
+                  text=f"Plan actuel : {essais_cube} essais aux sommets (répétitions comprises), {parametres} paramètres estimés par le modèle.").pack(anchor="w")
+        self.texte = tk.Text(cadre, width=70, height=14, font=tkfont.nametofont("TkFixedFont"), state="disabled")
+        self.texte.pack(fill="both", expand=True, pady=(8, 0))
+        barre = ttk.Frame(cadre)
+        barre.pack(fill="x", pady=(8, 0))
+        ttk.Button(barre, text="Calculer", command=self.calculer).pack(side="left")
+        self.bt_util = ttk.Button(barre, text="Utiliser ce nombre", command=self.utiliser, state="disabled")
+        self.bt_util.pack(side="left", padx=6)
+        ttk.Button(barre, text="Fermer", command=self.win.destroy).pack(side="right")
+        self.win.bind("<Escape>", lambda e: self.win.destroy())
+        _placer_fenetre(self.win, famille.app.root, 600)
+
+    def calculer(self):
+        from tkinter import messagebox
+        try:
+            ecart = lire_nombre(self.v_ecart.get(), "l'effet à détecter")
+            sigma = lire_nombre(self.v_sigma.get(), "l'écart-type")
+            pw = lire_nombre(self.v_puiss.get(), "la puissance")
+            al = lire_alpha(self.v_alpha.get())
+            if ecart is None or sigma is None or pw is None:
+                raise ErreurDOE("Renseigner l'effet à détecter, l'écart-type et la puissance visée.")
+            brut, _ = appeler_r("puissance_centres", {"essais_cube": self.essais, "parametres": self.params, "ecart": ecart, "sigma": sigma,
+                                                      "puissance": pw, "alpha": al}, None, conserver=False)
+        except ErreurDOE as e:
+            messagebox.showerror(TITRE, str(e), parent=self.win)
+            return
+        lignes = [str(x) for x in _liste(brut.get("lignes"))]
+        t = brut.get("tables", {}).get("Puissance", {})
+        nc, dd, pu = _liste(t.get("Points_centraux")), _liste(t.get("ddl_erreur")), _liste(t.get("Puissance"))
+        lignes += ["", "Points centraux   ddl erreur   Puissance"]
+        for a, b, c in list(zip(nc, dd, pu))[:12]:
+            lignes.append(f"{int(a):>9}   {int(b):>9}   " + ("—" if c is None else f"{float(c):.3f}".replace(".", ",")))
+        self.texte.configure(state="normal")
+        self.texte.delete("1.0", "end")
+        self.texte.insert("1.0", "\n".join(lignes))
+        self.texte.configure(state="disabled")
+        r = brut.get("recommande")
+        self.reco = int(r) if isinstance(r, (int, float)) else None
+        self.bt_util.configure(state="normal" if self.reco else "disabled")
+
+    def utiliser(self):
+        if self.reco:
+            self.fam.opt["centres"].set(str(self.reco))
+            self.win.destroy()
 
 
 class DialogueCollage:
@@ -1890,6 +2080,9 @@ MODELES = {
     "surface": [("Linéaire", "lineaire"), ("Linéaire et interactions à 2 facteurs", "interactions"), ("Quadratique complet", "quadratique")],
     "melange": [("Linéaire", "lineaire"), ("Quadratique", "quadratique"), ("Cubique spécial", "cubique_special"), ("Cubique complet", "cubique")],
 }
+MODELES_3N = [("Linéaire", "lineaire"), ("Linéaire et interactions à 2 facteurs", "interactions"), ("Linéaire et carrés (effets quadratiques)", "lineaire_carre"),
+              ("Quadratique complet (carrés et interactions à 2 facteurs)", "quadratique")]
+TYPE_3N = "Plan complet à 2 et 3 niveaux"
 MODELE_DEFAUT = {"criblage": "ordre1", "factoriel": "ordre2", "surface": "quadratique", "melange": "quadratique"}
 TYPES_RSB = [("Plus grand est meilleur", "plus_grand"), ("Plus petit est meilleur", "plus_petit"),
              ("Cible nominale (moyenne et dispersion)", "nominal_1"), ("Cible nominale (dispersion seule)", "nominal_2")]
@@ -1995,18 +2188,20 @@ class Famille:
         sp = ttk.Spinbox(top, from_=c["nmin"], to=c["nmax"], width=4, textvariable=self.v_nb, command=self._maj_nb)
         sp.pack(side="left", padx=6)
         sp.bind("<Return>", lambda e: self._maj_nb())
+        sp.bind("<KP_Enter>", lambda e: self._maj_nb())
         sp.bind("<FocusOut>", lambda e: self._maj_nb())
+        # boutons puis options réservés en bas AVANT la zone des facteurs (extensible) : ils restent visibles même si la fenêtre est peu haute
+        barre = ttk.Frame(parent)
+        barre.pack(fill="x", side="bottom", pady=(8, 0))
+        ttk.Button(barre, text="Générer le plan", command=self.generer).pack(side="left")
+        ttk.Button(barre, text="Effacer le plan", command=self.effacer_plan).pack(side="left", padx=6)
+        opts = ttk.LabelFrame(parent, text="Options du plan")
+        opts.pack(fill="x", side="bottom", pady=(6, 0))
+        getattr(self, "_options_" + self.cle)(opts)
         cadre = ttk.LabelFrame(parent, text=c["mot_f"])
         cadre.pack(fill="both", expand=True)
         self.defil = CadreDefilant(cadre)
         self.defil.frame.pack(fill="both", expand=True, padx=4, pady=4)
-        opts = ttk.LabelFrame(parent, text="Options du plan")
-        opts.pack(fill="x", pady=(6, 0))
-        getattr(self, "_options_" + self.cle)(opts)
-        barre = ttk.Frame(parent)
-        barre.pack(fill="x", pady=(8, 0))
-        ttk.Button(barre, text="Générer le plan", command=self.generer).pack(side="left")
-        ttk.Button(barre, text="Effacer le plan", command=self.effacer_plan).pack(side="left", padx=6)
 
     def _lg(self, parent, r, texte, widget, col=0, span=1):
         ttk = self.app.ttk
@@ -2020,10 +2215,12 @@ class Famille:
             r += 1
         if centres:
             self._lg(parent, r, "Points centraux", ttk.Entry(parent, textvariable=self.opt["centres"], width=6))
+            if blocs:
+                ttk.Button(parent, text="Calculer le nombre…", command=self.calculer_centres).grid(row=r, column=2, padx=6, sticky="w")
             r += 1
         if blocs:
             self._lg(parent, r, "Blocs", ttk.Entry(parent, textvariable=self.opt["blocs"], width=6))
-            ttk.Label(parent, text="1 = sans blocs (voir l'aide)", foreground="#666666").grid(row=r, column=2, sticky="w", padx=6)
+            ttk.Label(parent, text="1 = absence de blocs", foreground="#666666").grid(row=r, column=2, sticky="w", padx=6)
             r += 1
         ttk.Checkbutton(parent, text="Ordre d'exécution aléatoire", variable=self.opt["alea"]).grid(row=r, column=0, columnspan=3, sticky="w", padx=6, pady=2)
         self._lg(parent, r + 1, "Graine (facultatif)", ttk.Entry(parent, textvariable=self.opt["graine"], width=8))
@@ -2046,7 +2243,7 @@ class Famille:
 
     def _options_factoriel(self, p):
         ttk = self.app.ttk
-        cb = ttk.Combobox(p, textvariable=self.opt["type"], state="readonly", width=24, values=["Plan complet", "Plan fractionnaire"])
+        cb = ttk.Combobox(p, textvariable=self.opt["type"], state="readonly", width=30, values=["Plan complet", "Plan fractionnaire", TYPE_3N])
         self._lg(p, 0, "Type", cb, span=2)
         cb.bind("<<ComboboxSelected>>", lambda e: self._etat_options())
         self.cb_frac = ttk.Combobox(p, textvariable=self.opt["fraction"], state="readonly", width=38)
@@ -2124,6 +2321,8 @@ class Famille:
             fr = self.opt["type"].get() == "Plan fractionnaire"
             etat(self.cb_frac, fr)
             etat(self.ent_gens, fr)
+            for ck in getattr(self, "cks_n3", []):
+                etat(ck, self.opt["type"].get() == TYPE_3N)
         elif self.cle == "surface":
             ccc = code_de(self.opt["type"].get(), TYPES_SURFACE) == "ccc"
             etat(self.cb_alpha, ccc)
@@ -2199,7 +2398,7 @@ class Famille:
             i = len(self.lignes_fact)
             m = self.cle == "melange"
             self.lignes_fact.append({"nom": tk.StringVar(value=f"{self.cfg['nom']} {lettre(i)}"), "a": tk.StringVar(value="0" if m else ""),
-                                     "b": tk.StringVar(value="1" if m else ""), "niv": tk.StringVar()})
+                                     "b": tk.StringVar(value="1" if m else ""), "niv": tk.StringVar(), "n3": tk.BooleanVar(value=False)})
         del self.lignes_fact[n:]
         self._dessiner_facteurs()
         self._maj_fractions()
@@ -2218,6 +2417,9 @@ class Famille:
             ent = ["", "Nom", "Borne basse", "Borne haute"]
         else:
             ent = ["", "Nom", "Niveau bas", "Niveau haut"]
+            if self.cle == "factoriel":
+                ent.append("3 niv.")
+        self.cks_n3 = []
         for j, t in enumerate(ent):
             ttk.Label(inner, text=t, font=("TkDefaultFont", 9, "bold")).grid(row=0, column=j, padx=3, pady=(2, 4), sticky="w")
         for i, v in enumerate(self.lignes_fact):
@@ -2228,6 +2430,13 @@ class Famille:
             else:
                 ttk.Entry(inner, textvariable=v["a"], width=10).grid(row=i + 1, column=2, padx=3, pady=1)
                 ttk.Entry(inner, textvariable=v["b"], width=10).grid(row=i + 1, column=3, padx=3, pady=1)
+                if self.cle == "factoriel":
+                    ck = ttk.Checkbutton(inner, variable=v["n3"])
+                    ck.grid(row=i + 1, column=4, padx=3, pady=1)
+                    self.cks_n3.append(ck)
+        if self.cle == "factoriel":
+            for ck in self.cks_n3:
+                ck.configure(state="normal" if self.opt["type"].get() == TYPE_3N else "disabled")
 
     def _collecter(self):
         """Définition des facteurs saisis -> liste de dict pour R ; contrôles de saisie."""
@@ -2265,8 +2474,13 @@ class Famille:
                     lo, hi = lire_nombre(a), lire_nombre(b)
                     if lo >= hi:
                         raise ErreurDOE(f"« {nom} » : le niveau bas doit être inférieur au niveau haut.")
-                    res.append({"nom": nom, "type": "num", "bas": lo, "haut": hi})
+                    d = {"nom": nom, "type": "num", "bas": lo, "haut": hi}
+                    if self.cle == "factoriel" and self.opt["type"].get() == TYPE_3N and v["n3"].get():
+                        d["nb_niveaux"] = 3                          # niveau bas, milieu (calculé), niveau haut
+                    res.append(d)
                 else:
+                    if self.cle == "factoriel" and self.opt["type"].get() == TYPE_3N and v["n3"].get():
+                        raise ErreurDOE(f"« {nom} » : un facteur à 3 niveaux doit être quantitatif (niveaux bas et haut numériques ; le milieu est calculé).")
                     if self.cle == "surface":
                         raise ErreurDOE(f"« {nom} » : un plan de surface exige des facteurs quantitatifs (niveaux numériques).")
                     if a == b:
@@ -2299,6 +2513,10 @@ class Famille:
                 return "plan_criblage", base
             if o["type"].get() == "Plan fractionnaire":
                 base.update({"type": "fractionnaire", "generateurs": self._gens()})
+            elif o["type"].get() == TYPE_3N:
+                if not any(f.get("nb_niveaux") == 3 for f in facteurs):
+                    raise ErreurDOE("Cocher « 3 niveaux » pour au moins un facteur (tous les facteurs cochés : plan 3^k ; une partie : plan mixte, par exemple 2 × 3 × 3).")
+                base["type"] = "multiniveaux"
             else:
                 base["type"] = "complet"
             return "plan_factoriel", base
@@ -2328,6 +2546,28 @@ class Famille:
         if t == "reseau":
             base["degre"] = self._entier(o["degre"], "Degré", 1, 2)
         return "plan_melange", base
+
+    def calculer_centres(self):
+        """Ouvre le calcul du nombre de points centraux (puissance du test de courbure) pour le plan défini dans le formulaire."""
+        from tkinter import messagebox
+        try:
+            k = int(float(self.v_nb.get()))
+            rep_ = self._entier(self.opt["rep"], "Répétitions", 1, 1)
+            blocs = self._entier(self.opt["blocs"], "Blocs", 1, 1)
+            if self.cle == "criblage" and self.opt["methode"].get().startswith("Plackett"):
+                ne = self.opt["nb_essais"].get()
+                n = next((t for t in (8, 12, 16, 20, 24, 32) if t - 1 >= k), 32) if ne == "Automatique" else int(ne)
+            elif self.cle == "factoriel" and self.opt["type"].get() == TYPE_3N:
+                raise ErreurDOE("Le calcul s'applique aux plans à 2 niveaux : dans un plan à 3 niveaux, la courbure est estimée par les termes quadratiques.")
+            elif (self.cle == "criblage") or self.opt["type"].get() == "Plan fractionnaire":
+                n = 2 ** (k - len(self._gens()))
+            else:
+                n = 2 ** k
+            p_mod = 1 + k + (k * (k - 1) // 2 if self.cle == "factoriel" else 0) + (blocs - 1)
+        except (ErreurDOE, ValueError) as e:
+            messagebox.showerror(TITRE, str(e))
+            return
+        DialogueCentres(self, n * rep_, min(p_mod, n * rep_))
 
     def _gens(self):
         g = [x.strip() for x in re.split(r"[;,\s]+", self.opt["gens"].get()) if x.strip()]
@@ -2647,6 +2887,13 @@ class Famille:
                 self._coller_grille(iid, nom, t)
                 return "break"
             return None
+        def touche(ev):
+            """Entrée du clavier principal ou du pavé numérique (selon le système, celui-ci peut être transmis sous un autre nom)."""
+            if ev.keysym in ("Return", "KP_Enter", "ISO_Enter") or ev.char in ("\r", "\n") or ev.keycode in (13, 104):
+                valider(True)
+                return "break"
+            return None
+        e.bind("<Key>", touche)
         e.bind("<Return>", lambda ev: valider(True))
         e.bind("<KP_Enter>", lambda ev: valider(True))
         e.bind("<Escape>", annuler)
@@ -2717,14 +2964,42 @@ class Famille:
             return
         DialogueCollage(self)
 
+    def _confirmer_rapport(self):
+        """Avant un import de données : le rapport en cours (résultats, titre, auteur, conclusions) est conservé ou effacé au choix.
+        Retourne False si l'utilisateur annule."""
+        app = self.app
+        meta = app._meta_rapport()
+        if not (app.journal or meta["conclusion"] or meta["auteur"]):
+            return True
+        rep = boite_dialogue(app.root, TITRE,
+                             "L'import remplace les données : les résultats actuels seront effacés.\n\n"
+                             "Le rapport en cours contient des informations"
+                             + (f" ({len(app.journal)} résultat(s))" if app.journal else "") + ".\n"
+                             "Que faire des résultats,... conclusions ?",
+                             ("Conserver le rapport", "Effacer le rapport", "Annuler"), defaut=0)
+        if rep == 2 or rep not in (0, 1):
+            return False
+        if rep == 1:
+            app.journal.clear()
+            app._rafraichir_journal()
+            app._fixer_meta_rapport({})
+        return True
+
     def integrer_reponses(self, texte, ordre_standard):
-        ncol = integrer_reponses(self.plan, texte, ordre_standard)
+        if not self._confirmer_rapport():
+            return
+        try:
+            ncol = integrer_reponses(self.plan, texte, ordre_standard)
+        except ErreurPlanDifferent as e:
+            self._proposer_remplacement(texte, str(e))
+            return
         self.afficher_plan()
         self.maj_formulaires()
         self.app.statut(f"{ncol} colonne(s) de réponses enregistrée(s).")
 
     def importer(self):
-        """Réintègre un plan exporté en CSV puis complété (réponses ajoutées dans une ou plusieurs colonnes)."""
+        """Réintègre un plan exporté en CSV puis complété (réponses ajoutées dans une ou plusieurs colonnes) ; si le fichier décrit un autre plan
+        (autres facteurs, autres essais), propose de remplacer le plan actuel par celui du fichier."""
         from tkinter import filedialog, messagebox
         if self.plan is None and self.cle in ("taguchi", "melange"):
             messagebox.showinfo(TITRE, "Pour cette famille, générer d'abord le plan (mêmes facteurs et même graine que le fichier exporté).")
@@ -2739,14 +3014,49 @@ class Famille:
                 texte = brut.decode("utf-8-sig")
             except UnicodeDecodeError:
                 texte = brut.decode("latin-1")
+        except OSError as e:
+            messagebox.showerror(TITRE, str(e))
+            return
+        self._importer_texte(texte)
+
+    def _importer_texte(self, texte):
+        from tkinter import messagebox
+        if not self._confirmer_rapport():
+            return
+        try:
             reconstruit = self.plan is None
             plan = self.plan
             if reconstruit:
                 plan = plan_depuis_csv(self.cle, [v["nom"].get().strip() for v in self.lignes_fact], texte)
             noms, remarques = importer_plan_csv(plan, texte)
+        except ErreurPlanDifferent as e:
+            self._proposer_remplacement(texte, str(e))
+            return
         except (ErreurDOE, OSError) as e:
             messagebox.showerror(TITRE, str(e))
             return
+        self._finir_import(plan, noms, remarques, reconstruit)
+
+    def _proposer_remplacement(self, texte, motif):
+        """Le fichier décrit un autre plan que celui affiché : remplacement du plan par celui du fichier (après confirmation)."""
+        from tkinter import messagebox
+        if self.cle in ("taguchi", "melange"):
+            messagebox.showerror(TITRE, motif + "\n\nPour cette famille, régénérer le plan avec les mêmes facteurs et la même graine que le fichier, puis importer.")
+            return
+        if boite_dialogue(self.app.root, TITRE, motif + "\n\nRemplacer le plan actuel (facteurs, essais et réponses saisies) par celui du fichier ?",
+                          ("Remplacer", "Annuler"), defaut=1) != 0:
+            return
+        try:
+            plan = plan_depuis_csv(self.cle, [], texte)
+            noms, remarques = importer_plan_csv(plan, texte)
+        except (ErreurDOE, OSError) as e:
+            messagebox.showerror(TITRE, str(e))
+            return
+        remarques.insert(0, "\nLe plan précédent a été remplacé par celui du fichier.")
+        self._finir_import(plan, noms, remarques, True)
+
+    def _finir_import(self, plan, noms, remarques, reconstruit):
+        from tkinter import messagebox
         if reconstruit:
             self.restaurer(plan)                      # aligne aussi le tableau « Facteurs » sur le fichier
             self.v_rep.set("")
@@ -2761,7 +3071,9 @@ class Famille:
                     o["blocs"].set(str(deduit["blocs"]))
                 if "aleatoire" in deduit:
                     o["alea"].set(bool(deduit["aleatoire"]))
-                if self.cle == "factoriel" and "complet" in deduit:
+                if self.cle == "factoriel" and deduit.get("multi"):
+                    o["type"].set(TYPE_3N)
+                elif self.cle == "factoriel" and "complet" in deduit:
                     o["type"].set("Plan complet" if deduit["complet"] else "Plan fractionnaire")
                 self._maj_fractions()
                 self.maj_formulaires()
@@ -2772,12 +3084,14 @@ class Famille:
                 lib.append(f"{deduit['centres']} point(s) central(aux)")
             if deduit.get("blocs", 1) > 1:
                 lib.append(f"{deduit['blocs']} blocs")
-            if self.cle == "factoriel" and "complet" in deduit:
+            if self.cle == "factoriel" and deduit.get("multi"):
+                lib.append("plan complet à 2 et 3 niveaux")
+            elif self.cle == "factoriel" and "complet" in deduit:
                 lib.append("plan complet" if deduit["complet"] else "plan fractionnaire (générateurs non retrouvés)")
             if lib:
-                remarques.insert(0, "Options retrouvées dans le fichier : " + ", ".join(lib) + ".")
-            remarques.insert(0, "Plan reconstruit à partir du fichier (sans régénération) ; Tableaux d'alias & Informations de construction "
-                                "d'origine non disponibles ; l'analyse porte sur les valeurs du fichier.")
+                remarques.insert(0, "Nota : " + ",\n".join(lib) + ".")
+            remarques.insert(0, "Plan (sans régénération) ;\nTableaux d'alias & Informations "
+                                "d'origine non disponibles.\n")
         self.afficher_plan()
         self.maj_formulaires()
         self.app.statut(f"Plan importé : réponse(s) {', '.join(noms)}.")
@@ -2838,8 +3152,9 @@ class Famille:
             self.cb_rep_a = ttk.Combobox(cad, textvariable=self.v_rep, state="readonly", width=18)
             self.cb_rep_a.grid(row=0, column=1, sticky="w")
             ttk.Label(cad, text="Modèle").grid(row=0, column=2, padx=(14, 4), sticky="e")
-            ttk.Combobox(cad, textvariable=self.v_modele, state="readonly", width=40, values=[l for l, _ in MODELES[self.cle]]).grid(row=0, column=3, sticky="w")
-            ttk.Checkbutton(cad, text="Réduire le modèle (élimination pas à pas des termes dont la p-value dépasse le risque α indiqué en haut de la fenêtre)",
+            self.cb_modele = ttk.Combobox(cad, textvariable=self.v_modele, state="readonly", width=52, values=[l for l, _ in MODELES[self.cle]])
+            self.cb_modele.grid(row=0, column=3, sticky="w")
+            ttk.Checkbutton(cad, text="Réduire le modèle (élimination pas à pas des termes dont la p-value dépasse le risque α)",
                             variable=self.v_reduire).grid(row=1, column=0, columnspan=4, sticky="w", padx=6)
             if self.cle == "melange":
                 ttk.Checkbutton(cad, text="Utiliser les pseudo-composants (bornes inférieures retranchées)", variable=self.v_pseudo).grid(row=2, column=0, columnspan=4, sticky="w", padx=6)
@@ -2854,7 +3169,7 @@ class Famille:
             raise ErreurDOE("Choisir une réponse.")
         if self.plan.nb_renseignes(r) < 2:
             raise ErreurDOE(f"La réponse « {r} » doit être renseignée pour au moins 2 essais.")
-        p = {"reponse": r, "modele": code_de(self.v_modele.get(), MODELES[self.cle]), "reduire": bool(self.v_reduire.get()),
+        p = {"reponse": r, "modele": code_de(self.v_modele.get(), self._modeles()), "reduire": bool(self.v_reduire.get()),
              "alpha_sortie": self.app._alpha()}
         if self.cle == "melange":
             p["pseudo"] = bool(self.v_pseudo.get())
@@ -3177,13 +3492,30 @@ class Famille:
         self.app.lancer(self.zones["optimisation"], "optimisation", base)
 
     def _params_modele_sans_reponse(self):
-        p = {"modele": code_de(self.v_modele.get(), MODELES[self.cle]), "reduire": bool(self.v_reduire.get()), "alpha_sortie": self.app._alpha()}
+        p = {"modele": code_de(self.v_modele.get(), self._modeles()), "reduire": bool(self.v_reduire.get()), "alpha_sortie": self.app._alpha()}
         if self.cle == "melange":
             p["pseudo"] = bool(self.v_pseudo.get())
         return p
 
     # ------------------------------------------------------------------ synchronisation des formulaires
+    def _modeles(self):
+        """Liste des modèles proposés : plans à 3 niveaux (termes quadratiques) ou liste de la famille."""
+        if self.cle == "factoriel" and self.plan is not None and (self.plan.meta or {}).get("niveaux") == 3:
+            return MODELES_3N
+        return MODELES[self.cle]
+
+    def _maj_modeles(self):
+        if self.cle not in ("criblage", "factoriel", "surface", "melange"):
+            return
+        liste = self._modeles()
+        cb = getattr(self, "cb_modele", None)
+        if cb is not None:
+            cb.configure(values=[l for l, _ in liste])
+        if self.v_modele.get() not in [l for l, _ in liste]:
+            self.v_modele.set(libelle_de("quadratique" if liste is MODELES_3N else MODELE_DEFAUT.get(self.cle), liste))
+
     def maj_formulaires(self):
+        self._maj_modeles()
         p = self.plan
         reps = list(p.reponses) if p else []
         for nom in ("cb_rep_a", "cb_rep_s", "cb_rep_p"):
@@ -3228,6 +3560,11 @@ class Famille:
                 else:
                     v["a"].set(fmt_nombre(f["bas"], 8))
                     v["b"].set(fmt_nombre(f["haut"], 8))
+                    if self.cle == "factoriel":
+                        v["n3"].set(f.get("nb_niveaux") == 3)
+            if self.cle == "factoriel" and (plan.meta or {}).get("niveaux") == 3:
+                self.opt["type"].set(TYPE_3N)
+                self._etat_options()
         self.dernier_optimum = None
         self.afficher_plan()
         self.maj_formulaires()
@@ -3243,21 +3580,28 @@ Chaque famille de plans suit les mêmes étapes, dans les sous-onglets :
      (double-clic dans une cellule marquée ✎, ou « Saisir ou coller des réponses… »). Des valeurs copiées depuis un tableur se collent aussi
      directement dans le tableau : clic droit sur une cellule de réponse, « Coller à partir de cette cellule » (une colonne ou un bloc de cellules),
      ou Ctrl+V après avoir sélectionné une ligne et choisi la réponse ; dans la fenêtre de saisie, clic droit ou bouton « Coller ».
-     Un plan exporté en CSV puis complété dans un tableur se réintègre par « Importer un plan complété… » (rattachement par ordre standard ;
-     le plan doit d'abord être régénéré avec les mêmes facteurs et la même graine).
+     Un plan exporté en CSV puis complété dans un tableur se réintègre par « Importer un plan complété… » (rattachement par ordre standard,
+     colonnes du plan reconnues et vérifiées). Si un plan est déjà affiché et que le fichier décrit un autre plan (autres facteurs, autres essais),
+     le programme propose de le remplacer par celui du fichier (facteurs, essais, options et tableau « Facteurs » mis à jour) : les facteurs ne sont
+     jamais pris pour des réponses. Avant un import, si le rapport en cours contient des informations, le programme demande s'il
+     faut les conserver ou les effacer. Si le fichier correspond au plan affiché, seules les réponses sont ajoutées. 
+     Sans plan affiché, le plan est reconstruit à partir du fichier (sans alias ni générateurs d'origine). 
+     Les en-têtes d'autres logiciels sont reconnus (OrdreStd, OrdEssai, Blocs, PtCentr : 1 = point du plan, 0 = point central). 
+     Pour Taguchi et mélange, régénérer d'abord le plan avec les mêmes facteurs et la même graine.
   2. Analyse : choisir la réponse et le modèle ; le programme fournit l'ANOVA, les effets, les graphiques, les équations et le diagnostic des résidus.
+     Sans degré de liberté pour l'erreur, les effets sont évalués par la méthode de Lenth et les intervalles ne sont pas calculables.
   3. Graphiques du modèle (factoriel, surface, mélange) : lignes de niveau, surface 3D ou diagramme ternaire.
   4. Prévision et optimisation : prévision avec intervalles, puis recherche des réglages optimaux.
 Chaque résultat se copie vers Writer (tableaux) ou Calc (cellules) par les boutons « Copier… » placés au-dessus.
 
 
-Familles :
-  Criblage : repérer les facteurs influents avec un minimum d'essais (Plackett-Burman ou fractions à 2 niveaux).
-  Factoriel : plans complets ou fractionnaires à 2 niveaux (générateurs, résolution et structure d'alias affichées),
-     analyse des effets et interactions, réduction du modèle, prévision et optimisation.
-  Taguchi : tableaux orthogonaux, rapport signal/bruit, effets des niveaux, contributions, niveaux optimaux et intervalle de confirmation.
-  Surface : plans composites centrés et Box-Behnken, modèle du second degré, point stationnaire, optimisation.
-  Mélange : composants dont la somme vaut 1, modèles de Scheffé, diagramme ternaire, optimisation.
+Familles de Plans :
+  Criblage  : repérer les facteurs influents avec un minimum d'essais (Plackett-Burman ou fractions à 2 niveaux).
+  Factoriel : plans complets ou fractionnaires à 2 ou 3 niveaux (générateurs, résolution et structure d'alias affichées),
+              analyse des effets et interactions, réduction du modèle, prévision et optimisation.
+  Taguchi   : tableaux orthogonaux, rapport signal/bruit, effets des niveaux, contributions, niveaux optimaux et intervalle de confirmation.
+  Surface   : plans composites centrés et Box-Behnken, modèle du second degré, point stationnaire, optimisation.
+  Mélange   : composants dont la somme vaut 1, modèles de Scheffé, diagramme ternaire, optimisation.
 
 
 Saisie des Nombres :
@@ -3269,18 +3613,70 @@ Plan Aléatoire :
   ne se confonde avec l'effet d'un facteur étudié.
 
 
+Plans à 3 niveaux et plans mixtes (onglet Factoriel) :
+  Le type « Plan complet à 2 et 3 niveaux » teste tous les assemblages de niveaux. La colonne « 3 niv. » du tableau des facteurs indique, pour chaque
+  facteur, s'il est étudié à 3 niveaux (niveau bas, milieu calculé automatiquement, niveau haut) ou à 2 niveaux (bas et haut). 
+
+  Tous les facteurs cochés : plan 3^k (27 essais pour 3 facteurs) ; une partie seulement : plan mixte, par exemple 2 × 3 × 3 (18 essais).
+  - Seuls les facteurs quantitatifs peuvent avoir 3 niveaux ; un facteur qualitatif reste à 2 niveaux. Limites : 6 facteurs et 729 essais de base.
+  - Le nombre d'essais augmente très vite (3^k) : ces plans conviennent surtout pour 2 à 4 facteurs. 
+    Pour étudier une courbure à moindre coût, préférer un plan de surface (composite à faces centrées, Box-Behnken) ; 
+    et pour une fraction de plan à 3 niveaux, utiliser un tableau de Taguchi (L9, L18, L27).
+  - Les répétitions et les points centraux supplémentaires sont possibles. Les blocs ne le sont que si leur nombre divise le nombre de répétitions
+    (chaque bloc contient alors des répétitions complètes).
+  - Analyse : les modèles proposés sont « Linéaire », « Linéaire et interactions à 2 facteurs », « Linéaire et carrés » et « Quadratique complet ». 
+    Un terme quadratique n'existe que pour les facteurs à 3 niveaux ; il mesure la courbure de la réponse par rapport à ce facteur. 
+    Les effets sont lus dans les coefficients ; 
+    le Pareto est celui des coefficients standardisés. Les graphiques d'effets montrent la moyenne de la réponse à chacun des 3 niveaux, 
+    et les graphiques du modèle donnent lignes de niveau et surfaces.
+  - Un plan complet à 3 niveaux exporté, complété dans un tableur puis réimporté est reconnu automatiquement (milieu situé au centre du domaine).
+
+
+Points centraux et répétitions :
+  Un point central est un essai où tous les facteurs quantitatifs sont réglés au milieu de leur domaine (niveau 0 en unités codées, entre le
+  niveau bas et le niveau haut). C'est une forme de répétition : les points centraux sont tous réalisés dans les mêmes conditions, donc leur
+  dispersion mesure l'erreur expérimentale pure. Ils servent à :
+  - détecter une courbure : un plan à 2 niveaux ne modélise que des droites ; si la réponse au centre s'écarte de la moyenne des essais aux
+    sommets, le terme « Courbure (points centraux) » est significatif et un modèle du premier degré ne suffit pas (envisager un plan de surface) ;
+  - estimer l'erreur pure et tester le manque d'ajustement du modèle, avec des degrés de liberté supplémentaires pour l'erreur ;
+  - contrôler la stabilité du procédé : répartis dans le temps (ou entre les blocs), ils révèlent une dérive.
+
+  La courbure n'est pas un facteur : elle figure dans l'ANOVA et les coefficients, mais pas dans le Pareto.
+  Ils ne modifient pas l'estimation des effets des facteurs. Ils exigent des facteurs tous quantitatifs (pas de centre pour un facteur qualitatif).
+  Différence avec les répétitions du plan : une répétition refait tous les essais du plan, ce qui améliore la précision de tous les effets et fournit
+  aussi une erreur pure, mais coûte autant d'essais que le plan de base ; des points centraux n'ajoutent que quelques essais et sont les seuls à
+  révéler une courbure. Un plan à 2 niveaux avec 3 à 5 points centraux est un bon compromis. En surface de réponse, les points centraux sont
+  proposés par défaut (champ vide = valeur usuelle) et leur répétition sert à estimer l'erreur pure.
+
+  Les points centraux concernent l'ensemble des facteurs à la fois (tous au milieu de leur domaine) et sont tirés au hasard parmi les autres essais.
+  Combien en prévoir ? Un plan fractionnaire saturé (par exemple 2^(4−1), 8 essais pour 8 paramètres) n'a aucun degré de liberté pour l'erreur : sans
+  répétition, on ne peut pas dire si un effet est significatif. Les points centraux, réalisés dans les mêmes conditions, fournissent cette erreur.
+  Le bouton « Calculer le nombre… » (criblage fractionnaire et factoriel à 2 niveaux, à côté du champ « Points centraux ») cherche le plus petit nombre
+  de points centraux qui donne une puissance suffisante pour détecter un effet donné. Mode d'emploi :
+    1. Définir d'abord le plan (nombre de facteurs, type, fraction, répétitions, blocs) ; le calcul en tient compte.
+    2. Cliquer sur « Calculer le nombre… », puis saisir l'effet minimal à détecter (différence de réponse entre le niveau haut et le niveau bas d'un
+       facteur, dans l'unité de la réponse), l'écart-type σ de la mesure (connu par l'expérience ou un essai préalable) et la puissance visée (0,80 en
+       général) ; le risque α est celui du haut de la fenêtre.
+    3. « Calculer » donne le nombre minimal de points centraux et le tableau des puissances ; « Utiliser ce nombre » le reporte dans le champ « Points
+       centraux ». Cliquer ensuite sur « Générer le plan ».
+    Exemple : plan fractionnaire 2^(4−1) (8 essais), effet 0,75, σ = 0,2, puissance 0,80 → 4 points centraux (puissance réelle 0,926), soit 12 essais.
+
+
 Blocs (criblage fractionnaire et factoriel) :
-  Quand tous les essais ne peuvent pas être réalisés dans des conditions identiques (jours, lots de matière, opérateurs, machines…), on les répartit
-  en blocs. Un bloc n'est pas un facteur : c'est une source de variation que l'on isole, sans chercher à en étudier l'effet.
-  La colonne « Bloc » du plan indique le bloc de chaque essai ; les essais d'un même bloc sont exécutés ensemble (l'aléatoire joue à l'intérieur de chaque bloc).
+  Quand les essais ne peuvent pas être réalisés dans des conditions identiques (jours, lots matière, opérateurs, machines…), on les répartit en blocs. 
+  Ainsi, un bloc est une source potentielle de variation que l'on isole, sans chercher à en étudier l'effet.
+
+  La colonne « Bloc » du plan indique le bloc de chaque essai ; ceux d'un même bloc sont exécutés ensemble (l'aléa joue à l'intérieur de chaque bloc).
   - Avec des répétitions, si le nombre de blocs divise le nombre de répétitions, chaque bloc contient une ou plusieurs répétitions complètes du plan
     (par exemple 2 répétitions en 2 blocs : une répétition par bloc) ; aucun effet n'est alors confondu avec les blocs.
   - Si le nombre de blocs est un multiple du nombre de répétitions (par exemple 1 répétition en 2 ou 4 blocs), chaque répétition est découpée en blocs
     (puissance de 2) : le programme confond les blocs avec des interactions d'ordre élevé, peu probables, pour que les effets principaux et les
     interactions simples restent estimables ; les effets confondus sont rappelés dans la description du plan.
   - Les points centraux sont répartis entre les blocs.
-  Dans l'analyse, le bloc est pris en compte dans le modèle et dans l'ANOVA, toujours conservé lors de la réduction du modèle, mais il n'apparaît
-  ni dans les diagrammes (Pareto, effets) ni comme facteur ; l'équation est donnée en moyenne sur les blocs, puis bloc par bloc.
+
+  Dans l'analyse, le bloc est pris en compte dans le modèle et dans l'ANOVA, toujours conservé lors de la réduction du modèle,
+  l'équation est donnée en moyenne sur les blocs, puis bloc par bloc. Le bloc n'est pas un facteur : ainsi, il n'apparaît ni dans le Pareto
+  ni dans les graphiques d'effets.
   Les blocs ne sont pas proposés pour Plackett-Burman, Taguchi, surface et mélange.
 
 
@@ -3291,8 +3687,10 @@ Risque α et réduction du modèle :
 
 Graine :
   La graine est un nombre entier qui initialise le tirage au hasard de l'ordre d'exécution.
+
   Avec la même graine, les mêmes facteurs et les mêmes options, on obtient toujours exactement le même plan, dans le même ordre :
   c'est ce qui permet de régénérer un plan identique, par exemple avant d'importer un plan exporté puis complété.
+
   Sans graine (champ vide), un ordre différent est tiré à chaque génération. La valeur choisie n'a aucune importance en elle-même :
   aucune graine n'est meilleure qu'une autre ; il suffit de la noter pour pouvoir refaire le même plan.
 
@@ -3357,6 +3755,7 @@ class Application:
         self.file = queue.Queue()
         self.occupe = False
         self.chemin_projet = None
+        self._empreinte_enreg = None
         self.v_alpha = tk.StringVar(value="0,05")
         accueil = EcranAccueil(self.root)
         debut_accueil = time.time()
@@ -3377,9 +3776,9 @@ class Application:
         self._construire()
         self.root.update_idletasks()
         w = min(1280, self.root.winfo_screenwidth() - 60)
-        h = min(820, self.root.winfo_screenheight() - 90)
-        self.root.geometry(f"{w}x{h}+20+20")
-        self.root.minsize(900, 560)
+        h = min(900, self.root.winfo_screenheight() - 80)
+        self.root.geometry(f"{w}x{h}+20+10")
+        self.root.minsize(900, 640)
         if EST_WINDOWS:
             try:
                 self.root.state("zoomed")                  # agrandie au maximum (Windows)
@@ -3407,6 +3806,11 @@ class Application:
         ttk.Button(haut, text="Enregistrer le projet…", command=self.enregistrer).pack(side="left")
         ttk.Label(haut, text="Risque α des tests et intervalles :").pack(side="left", padx=(24, 4))
         ttk.Entry(haut, textvariable=self.v_alpha, width=7).pack(side="left")
+        bas = ttk.Frame(self.root)
+        bas.pack(fill="x", side="bottom")                          # réservée avant le notebook : toujours visible
+        self.v_statut = tk.StringVar()
+        ttk.Label(bas, textvariable=self.v_statut, anchor="w").pack(side="left", fill="x", expand=True, padx=8, pady=4)
+        self.barre = ttk.Progressbar(bas, mode="indeterminate", length=120)
         self.nb = ttk.Notebook(self.root)
         self.nb.pack(fill="both", expand=True, padx=6, pady=6)
         self.familles, self.cadres = {}, {}
@@ -3424,12 +3828,48 @@ class Application:
         t = tk.Text(aide, wrap="word", padx=14, pady=10, background="white", relief="flat")
         t.insert("1.0", TEXTE_AIDE)
         t.configure(state="disabled")
-        t.pack(fill="both", expand=True)
-        bas = ttk.Frame(self.root)
-        bas.pack(fill="x", side="bottom")
-        self.v_statut = tk.StringVar()
-        ttk.Label(bas, textvariable=self.v_statut, anchor="w").pack(side="left", fill="x", expand=True, padx=8, pady=2)
-        self.barre = ttk.Progressbar(bas, mode="indeterminate", length=120)
+        sb = ttk.Scrollbar(aide, orient="vertical", command=t.yview)
+        t.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        t.pack(side="left", fill="both", expand=True)
+        self._menu_aide(t)
+
+    def _menu_aide(self, t):
+        """Clic droit sur l'aide : copier la sélection, ou tout le texte."""
+        tk = self.tk
+        menu = tk.Menu(t, tearoff=0)
+
+        def copier():
+            try:
+                texte = t.get("sel.first", "sel.last")
+            except tk.TclError:
+                texte = TEXTE_AIDE
+            self.root.clipboard_clear()
+            self.root.clipboard_append(texte)
+
+        def tout():
+            t.tag_add("sel", "1.0", "end-1c")
+            t.focus_set()
+
+        def copier_tout():
+            self.root.clipboard_clear()
+            self.root.clipboard_append(TEXTE_AIDE)
+        menu.add_command(label="Copier", command=copier)
+        menu.add_command(label="Tout sélectionner", command=tout)
+        menu.add_command(label="Copier toute l'aide", command=copier_tout)
+
+        def ouvrir(ev):
+            t.focus_set()
+            try:
+                menu.tk_popup(ev.x_root, ev.y_root)
+            finally:
+                menu.grab_release()
+            return "break"
+        t.bind("<Button-3>", ouvrir)
+        t.bind("<Button-2>", ouvrir)
+        if sys.platform == "darwin":
+            t.bind("<Control-Button-1>", ouvrir)
+        t.bind("<Control-a>", lambda e: (tout(), "break")[1])
 
     def statut(self, texte):
         self.v_statut.set(texte)
@@ -3525,7 +3965,7 @@ class Application:
         tk, ttk = self.tk, self.ttk
         f = ttk.Frame(self.nb)
         self.nb.add(f, text="Rapport")
-        ttk.Label(f, wraplength=920, justify="left",
+        ttk.Label(f, wraplength=925, justify="left",
                   text="Chaque résultat calculé est ajouté ici. Saisir le titre, l'auteur et les conclusions du rapport, cocher (✓) les résultats à inclure dans le rapport PDF ; double-clic pour revoir un résultat.").pack(anchor="w", padx=8, pady=(8, 4))
         cad = ttk.LabelFrame(f, text="Rapport de synthèse PDF")
         cad.pack(fill="x", padx=8, pady=(0, 6))
@@ -3670,6 +4110,7 @@ class Application:
             messagebox.showerror(TITRE, f"Enregistrement impossible : {e}")
             return
         self.chemin_projet = chemin
+        self._empreinte_enreg = self._empreinte()
         self.statut(f"Projet enregistré : {Path(chemin).name}")
 
     def ouvrir(self):
@@ -3700,6 +4141,7 @@ class Application:
                         fam.dernier_optimum = res.optimum
         self._rafraichir_journal()
         self.chemin_projet = chemin
+        self._empreinte_enreg = self._empreinte()
         self.statut(f"Projet ouvert : {Path(chemin).name}")
 
     def _vider_tout(self):
@@ -3718,12 +4160,31 @@ class Application:
             return
         self._vider_tout()
         self.chemin_projet = None
+        self._empreinte_enreg = self._empreinte()
         self.statut("Nouveau projet.")
 
+    def _empreinte(self):
+        """Résumé de l'état du travail (plans, réponses, résultats du rapport, textes) : sert à savoir s'il a changé depuis le dernier enregistrement."""
+        try:
+            etat = {"plans": {c: f.plan.vers_dict() for c, f in self.familles.items() if f.plan is not None},
+                    "journal": [(e.famille.cle, str(e.heure), bool(e.inclus), e.res.titre, len(e.res.brut or "") if isinstance(e.res.brut, str) else 0) for e in self.journal],
+                    "meta": [self.v_alpha.get(), self.v_rap_titre.get(), self.v_rap_auteur.get(), self.txt_rap.get("1.0", "end").strip()]}
+            return json.dumps(etat, sort_keys=True, default=str)
+        except Exception:
+            return None
+
     def quitter(self):
-        if any(f.plan is not None for f in self.familles.values()) and \
-                boite_dialogue(self.root, TITRE, "Quitter le programme ? Le travail ne sera pas enregistré.", ("Quitter", "Annuler"), defaut=1) != 0:
-            return
+        if any(f.plan is not None for f in self.familles.values()) or self.journal:
+            emp = self._empreinte()
+            if emp is None or emp != self._empreinte_enreg:
+                rep = boite_dialogue(self.root, TITRE, "Le travail en cours n'a pas été enregistré depuis sa dernière modification.\n\nQue faire ?",
+                                     ("Enregistrer puis quitter", "Quitter sans enregistrer", "Annuler"), defaut=0)
+                if rep == 0:
+                    self.enregistrer()
+                    if self._empreinte() != self._empreinte_enreg:      # enregistrement annulé ou en échec
+                        return
+                elif rep != 1:
+                    return
         self.root.destroy()
 
 

@@ -30,6 +30,7 @@ executer <- function(par, dossier) {
   if (cmd == "plan_surface") return(resultat_plan(plan_surface(par)))
   if (cmd == "plan_melange") return(resultat_plan(plan_melange(par)))
   if (cmd == "plan_taguchi") return(resultat_plan(plan_taguchi(par)))
+  if (cmd == "puissance_centres") return(puissance_centres(par))
   if (cmd == "verifier_r") return(list(ok = TRUE, titre = "R prêt", lignes = list(R.version.string)))
   ctx <- charger_contexte(dossier, par)
   r <- switch(cmd,
