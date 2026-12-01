@@ -484,8 +484,15 @@ plan_surface <- function(par) {
   } else stop("Type de plan de surface inconnu.", call. = FALSE)
   plan <- finaliser_plan(codes, types, facteurs, par$aleatoire, par$graine)
   lignes <- c(titre, paste0("Codes : ", paste(sprintf("%s = %s", LETTERS[seq_len(k)], noms), collapse = " ; ")), lignes)
+  # niveaux réellement utilisés par chaque facteur (unités codées et valeurs réelles) : 3 niveaux pour Box-Behnken et composite à faces centrées, 5 pour les autres composites
+  cod <- sort(unique(round(as.numeric(codes), 6)))
+  fmt_code <- function(z) if (abs(z) < 1e-9) "0" else sprintf("%s%s", if (z > 0) "+" else "-", format(abs(z), decimal.mark = ",", digits = 4))
+  niv <- list(Facteur = noms)
+  for (z in cod) niv[[sprintf("Niveau %s", fmt_code(z))]] <- vapply(facteurs, function(f) valeur_reelle(f, z), 1)
+  tables <- list(Niveaux_des_facteurs = niv)
+  lignes <- c(lignes, sprintf("Niveaux par facteur : %d (%s, en unités codées ; valeurs réelles dans le tableau « Niveaux des facteurs »).", length(cod), paste(vapply(cod, fmt_code, ""), collapse = " ; ")))
   if (isTRUE(par$aleatoire)) lignes <- c(lignes, "Ordre d'exécution : aléatoire (l'ordre standard est conservé dans la colonne « Ordre_standard »).")
-  list(titre = titre, lignes = lignes, tables = list(), plan = plan, meta = meta)
+  list(titre = titre, lignes = lignes, tables = tables, plan = plan, meta = meta)
 }
 
 # ---------------------------------------------------------------------------

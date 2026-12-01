@@ -2419,6 +2419,8 @@ class Famille:
             ent = ["", "Nom", "Niveau bas", "Niveau haut"]
             if self.cle == "factoriel":
                 ent.append("3 niv.")
+            elif self.cle == "surface":
+                ent.append("Milieu (calculé)")
         self.cks_n3 = []
         for j, t in enumerate(ent):
             ttk.Label(inner, text=t, font=("TkDefaultFont", 9, "bold")).grid(row=0, column=j, padx=3, pady=(2, 4), sticky="w")
@@ -2430,6 +2432,18 @@ class Famille:
             else:
                 ttk.Entry(inner, textvariable=v["a"], width=10).grid(row=i + 1, column=2, padx=3, pady=1)
                 ttk.Entry(inner, textvariable=v["b"], width=10).grid(row=i + 1, column=3, padx=3, pady=1)
+                if self.cle == "surface":
+                    mid = self.app.tk.StringVar()
+
+                    def maj(*_a, v=v, mid=mid):
+                        try:
+                            mid.set(fmt_nombre((lire_nombre(v["a"].get()) + lire_nombre(v["b"].get())) / 2, 8))
+                        except (ErreurDOE, TypeError):
+                            mid.set("")
+                    for cle_v in ("a", "b"):
+                        v[cle_v].trace_add("write", maj)
+                    maj()
+                    ttk.Label(inner, textvariable=mid, width=12, anchor="w", foreground="#555555").grid(row=i + 1, column=4, padx=3, pady=1, sticky="w")
                 if self.cle == "factoriel":
                     ck = ttk.Checkbutton(inner, variable=v["n3"])
                     ck.grid(row=i + 1, column=4, padx=3, pady=1)
@@ -3597,15 +3611,57 @@ Chaque résultat se copie vers Writer (tableaux) ou Calc (cellules) par les bout
 
 Familles de Plans :
   Criblage  : repérer les facteurs influents avec un minimum d'essais (Plackett-Burman ou fractions à 2 niveaux).
+              Parmi les tables à 2 niveaux, seuls les multiples de 8 permettent d'étudier des interactions ;
+              ainsi, les tables L12 ou L20 ne permettent pas d'étudier les interactions ; 
+              elles permettent de faire du criblage (screening), c'est-à-dire de détecter parmi un grand nombre de facteurs, ceux qui sont actifs.
+  
   Factoriel : plans complets ou fractionnaires à 2 ou 3 niveaux (générateurs, résolution et structure d'alias affichées),
               analyse des effets et interactions, réduction du modèle, prévision et optimisation.
+  
   Taguchi   : tableaux orthogonaux, rapport signal/bruit, effets des niveaux, contributions, niveaux optimaux et intervalle de confirmation.
-  Surface   : plans composites centrés et Box-Behnken, modèle du second degré, point stationnaire, optimisation.
+  
+  Surface   : plans composites centrés et Box-Behnken, modèle du second degré, point stationnaire, optimisation ;
+               
+              Plans Composites Vs Plans de Box-Behnken : ils ont pour objectif de modélisation - d'obtenir un polynôme de second degré.
+                Avantages - Plans Composites : ce sont des extensions des plans factoriels à 2 niveaux ;
+                                               ils ont une meilleure précision sur les coefficients ;
+                                               ils comportent moins d'essais pour les plans de plus de 4 facteurs.
+                Les composites centrés peuvent être construit par étapes : on commence par le plan factoriel, puis on complète seulement si une
+                courbure apparaît. Trois variantes, qui diffèrent par la place des points axiaux (distance α du centre, en unités codées) :
+                  · Circonscrit (CCC) : les points axiaux sont au-delà des niveaux bas et haut saisis (α > 1) ; le domaine étudié est donc plus large
+                    que celui saisi, et chaque facteur prend 5 niveaux. C'est la variante la plus précise, si les réglages extrêmes soient réalisables.
+                  · À faces centrées (CCF) : les points axiaux sont au centre des faces du cube (α = 1) ; ils restent dans les limites saisies, 
+                    et chaque facteur ne prend que 3 niveaux (bas, milieu, haut). C'est le bon choix quand on ne peut pas dépasser les limites.
+                  · Inscrit (CCI) : les niveaux saisis sont les limites extrêmes (les points axiaux) ; la partie factorielle est réduite pour rester à
+                    l'intérieur ; 5 niveaux par facteur. À préférer si les limites saisies ne peuvent absolument pas être dépassées.
+                Le choix de α fixe les propriétés du plan : « rotatable » (même précision à distance égale du centre, valeur usuelle), « orthogonal » 
+                (effets estimés indépendamment) ou valeur personnalisée. 
+                                               
+                Avantages - Box-Behnken : moins d'essais à réaliser pour 3 et 4 facteurs ;
+                                          pas d'essais aux positions extrêmes du domaine ;
+                                          aspect séquentiel permettant d'introduire successivement les facteurs ;
+                                          plus facile à réaliser (3 niveaux par facteur).
+                Box-Behnken est un plan à 3 niveaux par facteur (bas, milieu, haut) construit sur les milieux des arêtes du cube, plus des points 
+                centraux ; il n'y a aucun essai aux sommets du cube (là où tous les facteurs sont extrêmes en même temps). Il demande moins d'essais 
+                qu'un composite et convient quand les combinaisons extrêmes sont irréalisables ou dangereuses ; en revanche on ne peut pas l'obtenir
+                par étapes à partir d'un plan factoriel, et il n'explore pas les coins du domaine. De 3 à 5 facteurs.
+  
+              Les points centraux servent à estimer l'erreur pure et la courbure ; la valeur usuelle est proposée si le champ est vide.
+              Un modèle du 2nd degré (quadratique) est proposé par défaut ; un plan de surface n'est réalisable que si les facteurs sont quantitatifs.
+                             
   Mélange   : composants dont la somme vaut 1, modèles de Scheffé, diagramme ternaire, optimisation.
 
 
 Saisie des Nombres :
   La virgule et le point sont acceptés comme séparateur décimal. Dans un plan de Taguchi, les niveaux d'un facteur sont séparés par des points-virgules.
+
+
+Résolution :
+  Dans un plan de résolution IV (caractérisation), il peut rester des ambiguïtés dues à des confusions d'actions entre interactions.
+  Pour lever le doute, on peut appliquer le principe d'hérédité :
+       "pour qu'une interaction soit active, il faut qu'au moins un des facteurs qui la composent soit actif" ;
+       ainsi plus les facteurs qui composent une interaction sont actifs, plus l'interaction a des chances d'être elle-même active
+       (ce principe est une généralité qui accepte des exceptions).
 
 
 Plan Aléatoire :
@@ -3653,12 +3709,12 @@ Points centraux et répétitions :
   répétition, on ne peut pas dire si un effet est significatif. Les points centraux, réalisés dans les mêmes conditions, fournissent cette erreur.
   Le bouton « Calculer le nombre… » (criblage fractionnaire et factoriel à 2 niveaux, à côté du champ « Points centraux ») cherche le plus petit nombre
   de points centraux qui donne une puissance suffisante pour détecter un effet donné. Mode d'emploi :
-    1. Définir d'abord le plan (nombre de facteurs, type, fraction, répétitions, blocs) ; le calcul en tient compte.
-    2. Cliquer sur « Calculer le nombre… », puis saisir l'effet minimal à détecter (différence de réponse entre le niveau haut et le niveau bas d'un
-       facteur, dans l'unité de la réponse), l'écart-type σ de la mesure (connu par l'expérience ou un essai préalable) et la puissance visée (0,80 en
-       général) ; le risque α est celui du haut de la fenêtre.
-    3. « Calculer » donne le nombre minimal de points centraux et le tableau des puissances ; « Utiliser ce nombre » le reporte dans le champ « Points
-       centraux ». Cliquer ensuite sur « Générer le plan ».
+    - Définir d'abord le plan (nombre de facteurs, type, fraction, répétitions, blocs) ; le calcul en tient compte.
+    - Cliquer sur « Calculer le nombre… », puis saisir l'effet minimal à détecter (différence de réponse entre le niveau haut et le niveau bas d'un
+      facteur, dans l'unité de la réponse), l'écart-type σ de la mesure (connu par l'expérience ou un essai préalable) et la puissance visée (0,80 en
+      général) ; le risque α est celui du haut de la fenêtre.
+    - « Calculer » donne le nombre minimal de points centraux et le tableau des puissances ; « Utiliser ce nombre » le reporte dans le champ « Points
+      centraux ». Cliquer ensuite sur « Générer le plan ».
     Exemple : plan fractionnaire 2^(4−1) (8 essais), effet 0,75, σ = 0,2, puissance 0,80 → 4 points centraux (puissance réelle 0,926), soit 12 essais.
 
 
@@ -3685,9 +3741,7 @@ Risque α et réduction du modèle :
   (la case « Réduire le modèle » est présente dans les analyses de criblage, factoriel, surface et mélange).
 
 
-Graine :
-  La graine est un nombre entier qui initialise le tirage au hasard de l'ordre d'exécution.
-
+Graine : la graine est un nombre entier qui initialise le tirage au hasard de l'ordre d'exécution.
   Avec la même graine, les mêmes facteurs et les mêmes options, on obtient toujours exactement le même plan, dans le même ordre :
   c'est ce qui permet de régénérer un plan identique, par exemple avant d'importer un plan exporté puis complété.
 
@@ -3965,8 +4019,8 @@ class Application:
         tk, ttk = self.tk, self.ttk
         f = ttk.Frame(self.nb)
         self.nb.add(f, text="Rapport")
-        ttk.Label(f, wraplength=925, justify="left",
-                  text="Chaque résultat calculé est ajouté ici. Saisir le titre, l'auteur et les conclusions du rapport, cocher (✓) les résultats à inclure dans le rapport PDF ; double-clic pour revoir un résultat.").pack(anchor="w", padx=8, pady=(8, 4))
+        ttk.Label(f, wraplength=1220, justify="left",
+                  text="Tous les résultats sont ajoutés ici. Saisir ensuite le titre, l'auteur et les conclusions du rapport, cliquer dans la colonne « Inclure » pour sélectionner ou pas un résultat (☑ = dans le rapport PDF), ▲ ▼ pour changer l'ordre des résultats dans le rapport, « Retirer » pour supprimer ; et un double-clic pour revoir un résultat.").pack(anchor="w", padx=8, pady=(8, 4))
         cad = ttk.LabelFrame(f, text="Rapport de synthèse PDF")
         cad.pack(fill="x", padx=8, pady=(0, 6))
         haut = ttk.Frame(cad)
@@ -3987,16 +4041,26 @@ class Application:
         self.txt_rap.pack(side="left", fill="x", expand=True)
         barre = ttk.Frame(f)
         barre.pack(fill="x", padx=8, pady=4)
-        for t, c in (("Inclure / exclure", self.basculer), ("Revoir", self.revoir), ("Supprimer", self.supprimer_entree), ("Tout vider", self.vider_journal)):
+        for t, c in (("Tout inclure", lambda: self._inclure_tout(True)), ("Ne rien inclure", lambda: self._inclure_tout(False)),
+                     ("Revoir", self.revoir), ("Retirer", self.supprimer_entree), ("Tout vider", self.vider_journal)):
             ttk.Button(barre, text=t, command=c).pack(side="left", padx=(0, 4))
+        ttk.Button(barre, text="▲ Monter", command=lambda: self.deplacer_journal(-1)).pack(side="left", padx=(14, 3))
+        ttk.Button(barre, text="▼ Descendre", command=lambda: self.deplacer_journal(1)).pack(side="left", padx=3)
         ttk.Button(barre, text="Exporter le rapport (PDF)…", command=self.exporter_rapport).pack(side="right")
-        self.arbre_j = ttk.Treeview(f, columns=("inclus", "heure", "famille", "titre"), show="headings", height=8, selectmode="browse")
-        for c, t, w in (("inclus", "Inclus", 60), ("heure", "Date et heure", 150), ("famille", "Famille", 120), ("titre", "Résultat", 600)):
+        cj = ttk.Frame(f)
+        cj.pack(fill="both", expand=True, padx=8, pady=6)
+        self.arbre_j = ttk.Treeview(cj, columns=("inclus", "heure", "famille", "titre"), show="headings", height=8, selectmode="extended")
+        for c, t, w in (("inclus", "Inclure", 60), ("heure", "Date et heure", 150), ("famille", "Famille", 120), ("titre", "Résultat", 600)):
             self.arbre_j.heading(c, text=t)
-            self.arbre_j.column(c, width=w, anchor="center" if c == "inclus" else "w")
-        self.arbre_j.pack(fill="both", expand=True, padx=8, pady=6)
-        self.arbre_j.bind("<Double-1>", lambda e: self.revoir())
+            self.arbre_j.column(c, width=w, anchor="center" if c == "inclus" else "w", stretch=(c == "titre"))
+        sj = ttk.Scrollbar(cj, orient="vertical", command=self.arbre_j.yview)
+        self.arbre_j.configure(yscrollcommand=sj.set)
+        sj.pack(side="right", fill="y")
+        self.arbre_j.pack(side="left", fill="both", expand=True)
+        self.arbre_j.bind("<Button-1>", self._clic_journal)
+        self.arbre_j.bind("<Double-Button-1>", lambda e: self.revoir() if self.arbre_j.identify_column(e.x) != "#1" else None)
         self.arbre_j.bind("<space>", lambda e: self.basculer())
+        self.arbre_j.bind("<Delete>", lambda e: self.supprimer_entree())
 
     def ajouter_journal(self, fam, zone, res):
         if zone is not None:
@@ -4005,11 +4069,54 @@ class Application:
         self.journal.append(e)
         self._rafraichir_journal()
 
-    def _rafraichir_journal(self):
+    def _rafraichir_journal(self, selection=None):
         a = self.arbre_j
         a.delete(*a.get_children())
         for i, e in enumerate(self.journal):
-            a.insert("", "end", iid=str(i), values=("✓" if e.inclus else "", e.heure.replace("T", " "), FAMILLES[e.famille.cle]["titre"][3:], e.res.titre))
+            a.insert("", "end", iid=str(i), values=("☑" if e.inclus else "☐", e.heure.replace("T", " "), FAMILLES[e.famille.cle]["titre"][3:], e.res.titre))
+        if selection:
+            a.selection_set([str(i) for i in selection])
+            a.see(str(selection[0]))
+
+    def _clic_journal(self, event):
+        """Clic dans la colonne « Inclure » : coche ou décoche le résultat."""
+        a = self.arbre_j
+        if a.identify_region(event.x, event.y) != "cell" or a.identify_column(event.x) != "#1":
+            return None
+        iid = a.identify_row(event.y)
+        if not iid:
+            return None
+        e = self.journal[int(iid)]
+        e.inclus = not e.inclus
+        a.set(iid, "inclus", "☑" if e.inclus else "☐")
+        return "break"
+
+    def _inclure_tout(self, oui):
+        for e in self.journal:
+            e.inclus = oui
+        self._rafraichir_journal()
+
+    def deplacer_journal(self, sens):
+        """Monte (sens = -1) ou descend (sens = 1) les résultats sélectionnés : l'ordre de la liste est celui du rapport PDF."""
+        from tkinter import messagebox
+        sel = sorted(int(i) for i in self.arbre_j.selection())
+        if not sel:
+            messagebox.showinfo(TITRE, "Sélectionner d'abord un ou plusieurs résultats dans la liste.")
+            return
+        n = len(self.journal)
+        if sens < 0:
+            if sel[0] == 0:
+                return
+            for k in sel:
+                self.journal[k - 1], self.journal[k] = self.journal[k], self.journal[k - 1]
+            nouveaux = [k - 1 for k in sel]
+        else:
+            if sel[-1] == n - 1:
+                return
+            for k in reversed(sel):
+                self.journal[k + 1], self.journal[k] = self.journal[k], self.journal[k + 1]
+            nouveaux = [k + 1 for k in sel]
+        self._rafraichir_journal(nouveaux)
 
     def _entree_choisie(self):
         from tkinter import messagebox
@@ -4039,10 +4146,12 @@ class Application:
         z.afficher(e.res)
 
     def supprimer_entree(self):
-        i = self._entree_choisie()
-        if i is not None:
+        """Retire du rapport tous les résultats sélectionnés."""
+        if self._entree_choisie() is None:
+            return
+        for i in sorted((int(k) for k in self.arbre_j.selection()), reverse=True):
             del self.journal[i]
-            self._rafraichir_journal()
+        self._rafraichir_journal()
 
     def vider_journal(self):
         if self.journal and boite_dialogue(self.root, TITRE, "Supprimer tous les résultats du rapport ?", ("Supprimer", "Annuler"), defaut=1) == 0:
