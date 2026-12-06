@@ -3610,15 +3610,36 @@ Chaque résultat se copie vers Writer (tableaux) ou Calc (cellules) par les bout
 
 
 Familles de Plans :
-  Criblage  : repérer les facteurs influents avec un minimum d'essais (Plackett-Burman ou fractions à 2 niveaux).
-              Parmi les tables à 2 niveaux, seuls les multiples de 8 permettent d'étudier des interactions ;
-              ainsi, les tables L12 ou L20 ne permettent pas d'étudier les interactions ; 
-              elles permettent de faire du criblage (screening), c'est-à-dire de détecter parmi un grand nombre de facteurs, ceux qui sont actifs.
+  Criblage  : Le criblage (screening) sert en début d'étude, quand de nombreux facteurs sont candidats et qu'on veut savoir lesquels comptent vraiment,
+              sans chercher à les quantifier finement. On y accepte de sacrifier les interactions pour tester un maximum de facteurs avec un minimum 
+              d'essais. Les plans de Plackett-Burman (8 à 32 essais) étudient jusqu'à N − 1 facteurs en N essais, mais leurs effets principaux sont 
+              partiellement confondus avec des interactions. 
+              Les fractions 2^(k−p) offrent la même idée avec une structure d'alias plus lisible. 
+              Parmi les tables à 2 niveaux, seuls les multiples de 8 permettent d'étudier des interactions (les tables L12 ou L20 ne le permettent pas). 
+              Et, si le plan n'a plus de degré de liberté pour estimer l'erreur, le programme évalue les effets par la méthode de Lenth. 
+              On retient ensuite les quelques facteurs les plus influents, que l'on étudie précisément avec un plan factoriel puis un plan de surface.
   
-  Factoriel : plans complets ou fractionnaires à 2 ou 3 niveaux (générateurs, résolution et structure d'alias affichées),
-              analyse des effets et interactions, réduction du modèle, prévision et optimisation.
+  Factoriel : Un plan factoriel fait varier tous les facteurs en même temps, à 2 niveaux (bas et haut). 
+              Le plan complet teste toutes les combinaisons (2^k essais) : il estime tous les effets principaux et toutes les interactions, mais 
+              le nombre d'essais double à chaque facteur ajouté. 
+              Le plan fractionnaire n'en réalise qu'une fraction (ex : la moitié ou le quart), choisie par des générateurs. 
+              Le prix à payer est la confusion : certains effets deviennent indiscernables (alias). 
+              La résolution résume le risque en : 
+              - III, des effets principaux sont confondus avec des interactions ; 
+              - IV, les interactions sont confondues entre elles ; 
+              - V et plus, la confusion est sans gravité. 
+              Les points centraux détectent une courbure, les répétitions affinent l'erreur, et les blocs isolent une source de variation connue 
+              (lot de matière, équipe, journée...). 
+              Le type « 3 niveaux » ajoute un niveau milieu à certains facteurs pour étudier les effets quadratiques.
   
-  Taguchi   : tableaux orthogonaux, rapport signal/bruit, effets des niveaux, contributions, niveaux optimaux et intervalle de confirmation.
+  Taguchi   : Les tableaux orthogonaux de Taguchi (L4 à L32) permettent d'étudier beaucoup de facteurs avec très peu d'essais, avec 2, 3 ou 5 niveaux
+              par facteur, et de mélanger des facteurs à 2 et 3 niveaux dans un même plan. 
+              Chaque colonne du tableau reçoit un facteur, et les colonnes restantes peuvent recevoir des interactions déclarées à l'avance ou rester 
+              libres pour estimer l'erreur. Le programme choisit le plus petit tableau qui convient. 
+              Ce qui distingue Taguchi, c'est le rapport signal/bruit : il mesure en une seule valeur la performance et la régularité de la réponse
+              (plus grand, plus petit, valeur cible…). On cherche ensuite les niveaux de chaque facteur qui le maximisent, ce qui rend le procédé 
+              robuste face aux variations qu'on ne maîtrise pas. L'analyse fournit l'ANOVA, la contribution de chaque facteur, les niveaux optimaux 
+              et un intervalle de confirmation à vérifier par un essai.
   
   Surface   : plans composites centrés et Box-Behnken, modèle du second degré, point stationnaire, optimisation ;
                
@@ -3649,7 +3670,25 @@ Familles de Plans :
               Les points centraux servent à estimer l'erreur pure et la courbure ; la valeur usuelle est proposée si le champ est vide.
               Un modèle du 2nd degré (quadratique) est proposé par défaut ; un plan de surface n'est réalisable que si les facteurs sont quantitatifs.
                              
-  Mélange   : composants dont la somme vaut 1, modèles de Scheffé, diagramme ternaire, optimisation.
+  Mélange   : Les composants sont des proportions qui totalisent toujours 100 % : augmenter l'un revient à diminuer les autres. 
+              On ne peut donc pas faire varier les facteurs indépendamment. Ainsi, on étudie la réponse en fonction de la composition. 
+              Les bornes basse et haute saisies limitent la part de chaque composant. 
+              
+              3 types de plans existent : 
+              - le réseau simplexe, qui répartit les essais régulièrement sur le domaine des compositions ; 
+              - le centroïde simplexe, qui teste les composants purs, les mélanges à parts égales et le centre ;
+              - et les sommets extrêmes, à choisir quand des bornes supérieures réduisent le domaine. 
+              
+              Le modèle de Scheffé (linéaire à cubique) remplace le modèle usuel : il n'a pas de constante, et ses termes croisés décrivent les 
+              synergies ou antagonismes entre composants. 
+              Le diagramme ternaire montre la réponse sur le domaine, 
+              et l'optimisation propose la composition idéale.
+
+  Pour mieux situer ces plans, voici la démarche habituelle : criblage pour éliminer les facteurs sans effet, factoriel pour mesurer effets et 
+  interactions, surface pour trouver l'optimum. 
+  Mélange et Taguchi sont des cas particuliers : 
+  - le 1er quand les facteurs sont des proportions, 
+  - le 2nd quand on cherche la robustesse avec un minimum d'essais.
 
 
 Saisie des Nombres :
