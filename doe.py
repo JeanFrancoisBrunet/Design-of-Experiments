@@ -12,7 +12,8 @@
 #  Dépendances : Python 3 + Tkinter (python3-tk) ; R + jsonlite (r-base, r-cran-jsonlite)
 #                reportlab (rapport PDF)  sudo apt install -y python3-reportlab
 #                Pillow (facultatif, affichage des graphiques)
-#  Windows     : Python 3.11+ (avec Tcl/Tk), R >= 4.2 (ou dossier R-portable à côté du programme) avec jsonlite ; pip install pillow reportlab
+#                openpyxl (facultatif, lecture des fichiers .xlsx)  sudo apt install -y python3-openpyxl
+#  Windows     : Python 3.11+ (avec Tcl/Tk), R >= 4.2 (ou dossier R-portable à côté du programme) avec jsonlite ; pip install pillow reportlab openpyxl (openpyxl : facultatif, lecture des fichiers .xlsx)
 #  Lancement   : python3 doe.py   (Windows : py doe.py)
 #  Auteur : Jean-François BRUNET – JFBConseils – Novembre 2026
 #  Rev.   :
@@ -365,7 +366,8 @@ class Plan:
                 w.writerow(["" if self.cols[c][i] is None else repr(self.cols[c][i]) if isinstance(self.cols[c][i], float) else self.cols[c][i] for c in cols])
 
     def exporter_csv(self, chemin):
-        """CSV lisible par un tableur français (point-virgule, virgule décimale, UTF-8 avec marque)."""
+        """CSV pour un tableur (point-virgule comme séparateur de colonnes, point décimal, UTF-8 avec marque) : un nombre décimal ne contient
+        ainsi jamais le séparateur, ce qui évite de décaler les colonnes à l'ouverture."""
         cols = self.ordre_colonnes()
         with open(chemin, "w", encoding="utf-8-sig", newline="") as f:
             w = csv.writer(f, delimiter=";")
@@ -391,9 +393,7 @@ class Plan:
 
 
 def fmt_export(v):
-    if isinstance(v, float):
-        return repr(v).replace(".", ",")
-    return str(v)
+    return repr(v) if isinstance(v, float) else str(v)
 
 
 def convertir_reponse(texte):
@@ -612,7 +612,7 @@ def lire_csv_brut(texte):
 _ALIAS_SYSTEME = {"ordrestd": "Ordre_standard", "ordrestandard": "Ordre_standard", "stdorder": "Ordre_standard",
                   "ordessai": "Ordre_essai", "ordreessai": "Ordre_essai", "ordreexecution": "Ordre_essai", "runorder": "Ordre_essai",
                   "bloc": "Bloc", "blocs": "Bloc", "block": "Bloc", "blocks": "Bloc",
-                  "typepoint": "Type_point", "typedepoint": "Type_point", "ptcentr": "Type_point", "ptcentral": "Type_point",
+                  "typepoint": "Type_point", "typedepoint": "Type_point", "typept": "Type_point", "ptcentr": "Type_point", "ptcentral": "Type_point",
                   "pointcentral": "Type_point", "pointcentraux": "Type_point", "centerpt": "Type_point"}
 _ALIAS_CENTRE_01 = {"ptcentr", "ptcentral", "pointcentral", "pointcentraux", "centerpt"}      # colonne 1/0 : 1 = point du plan, 0 = point central
 
@@ -632,7 +632,13 @@ def _noms_canoniques(noms, rangees):
         cible = _ALIAS_SYSTEME.get(cle)
         if not cible or n == cible or cible.lower() in pris - {n.lower()}:
             continue
-        if cle in _ALIAS_CENTRE_01:
+        if cle == "typept":                       # codes d'un plan de surface ou de mélange : 1 = point du plan, 0 = centre, −1 = point axial
+            vals = {r[j].strip() for r in rangees}
+            if not vals <= {"0", "1", "-1", "−1"}:
+                continue
+            for r in rangees:
+                r[j] = {"1": "Cube", "0": "Centre"}.get(r[j].strip(), "Axial")
+        elif cle in _ALIAS_CENTRE_01:
             vals = {r[j].strip() for r in rangees}
             if not vals <= {"0", "1"}:
                 continue
@@ -695,7 +701,9 @@ def plan_depuis_csv(famille, noms_facteurs, texte):
         raise ErreurDOE("Le fichier ne contient aucune ligne de données.")
     bas = {n.lower(): j for j, n in enumerate(noms) if n}
     systeme = {c.lower() for c in SYSTEME}
-    if not noms_facteurs or any(f.lower() not in bas for f in noms_facteurs):
+    if famille == "melange":
+        noms_facteurs = composants_du_fichier(noms, rangees, noms_facteurs)
+    elif not noms_facteurs or any(f.lower() not in bas for f in noms_facteurs):
         # noms du formulaire absents du fichier : facteurs = colonnes de tête (après les colonnes système) qui prennent peu de valeurs
         # différentes ; la première colonne presque toujours différente (mesures) et les suivantes sont des réponses
         noms_facteurs = []
@@ -726,7 +734,10 @@ def plan_depuis_csv(famille, noms_facteurs, texte):
         try:
             vals = [float(c.replace(",", ".")) for c in cel]
             cols[f] = vals
-            facteurs.append({"nom": f, "type": "num", "bas": min(vals), "haut": max(vals)})
+            # plan de surface avec points axiaux : le domaine (niveaux −1 / +1) est celui des points du plan, pas celui des points axiaux
+            axiaux = [i for i, t in enumerate(cols.get("Type_point", [])) if str(t).strip().lower() == "axial"]
+            hors = [v for i, v in enumerate(vals) if i not in set(axiaux)] if axiaux and famille == "surface" else vals
+            facteurs.append({"nom": f, "type": "num", "bas": min(hors or vals), "haut": max(hors or vals)})
         except ValueError:
             cols[f] = cel
             facteurs.append({"nom": f, "type": "cat", "niveaux": list(dict.fromkeys(cel))})
@@ -735,6 +746,8 @@ def plan_depuis_csv(famille, noms_facteurs, texte):
     if "Ordre_standard" not in cols:
         cols["Ordre_standard"] = list(range(1, len(rangees) + 1))
     meta = {}
+    if famille == "melange":
+        meta = {"famille": "melange", "type_plan": "importé", "bornes_bas": [f["bas"] for f in facteurs], "bornes_haut": [f["haut"] for f in facteurs]}
     multi = detecter_multiniveaux(cols, facteurs, len(rangees)) if famille == "factoriel" else None
     if multi:
         for f, m in zip(facteurs, multi):
@@ -742,6 +755,35 @@ def plan_depuis_csv(famille, noms_facteurs, texte):
                 f["nb_niveaux"] = 3
         meta = {"niveaux": 3, "resolution": "complet", "nb_niveaux": multi}
     return Plan(famille, facteurs, cols, meta, "Plan reconstruit depuis un fichier importé", ["Plan reconstruit à partir d'un CSV (construction d'origine inconnue)."])
+
+
+def composants_du_fichier(noms, rangees, noms_formulaire=None):
+    """Composants d'un plan de mélange lu dans un fichier : colonnes numériques consécutives (après les colonnes du plan) dont la somme
+    vaut 1 sur chaque ligne. Les noms du formulaire sont utilisés s'ils figurent tous dans le fichier."""
+    bas = {n.lower(): j for j, n in enumerate(noms) if n}
+    if noms_formulaire and all(f.lower() in bas for f in noms_formulaire):
+        return list(noms_formulaire)
+    systeme = {c.lower() for c in SYSTEME}
+    candidates = [j for j, n in enumerate(noms) if n and n.lower() not in systeme]
+
+    def nombre(c):
+        try:
+            return float(c.strip().replace(",", "."))
+        except ValueError:
+            return None
+    for debut in range(len(candidates)):
+        somme = [0.0] * len(rangees)
+        for k in range(debut, len(candidates)):
+            col = [nombre(r[candidates[k]]) for r in rangees]
+            if any(v is None or v < 0 for v in col):
+                break
+            somme = [s + v for s, v in zip(somme, col)]
+            if k > debut and all(abs(s - 1) < 1e-6 for s in somme):
+                return [noms[candidates[i]] for i in range(debut, k + 1)]
+            if any(s > 1 + 1e-6 for s in somme):
+                break
+    raise ErreurDOE("Impossible de reconnaître les composants du mélange : ils doivent être des colonnes numériques consécutives dont la somme vaut 1 "
+                    "sur chaque ligne.")
 
 
 def detecter_multiniveaux(cols, facteurs, n):
@@ -1395,6 +1437,89 @@ def _placer_fenetre(win, parent, largeur_min=460):
     win.geometry(f"{w}x{h}+{max(x, 0)}+{max(y, 0)}")
 
 
+def decoder_texte(brut):
+    """Décode un fichier texte : UTF-8 (avec ou sans BOM), à défaut Windows (cp1252), à défaut latin-1."""
+    for enc in ("utf-8-sig", "cp1252", "latin-1"):
+        try:
+            return brut.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return brut.decode("latin-1", "replace")
+
+
+def choisir_feuille(parent, noms):
+    """Fenêtre de choix d'une feuille d'un classeur ; retourne son nom, ou None si l'utilisateur annule."""
+    import tkinter as tk
+    from tkinter import ttk
+    win = tk.Toplevel(parent)
+    win.title(TITRE)
+    win.transient(parent)
+    res = {"nom": None}
+    ttk.Label(win, text="Ce classeur contient plusieurs feuilles. Choisir celle à lire :").pack(padx=14, pady=(12, 6), anchor="w")
+    lb = tk.Listbox(win, exportselection=False, height=min(12, len(noms)), width=44)
+    for n in noms:
+        lb.insert("end", n)
+    lb.selection_set(0)
+    lb.pack(padx=14, pady=4, fill="both", expand=True)
+
+    def ok(_e=None):
+        s = lb.curselection()
+        res["nom"] = noms[s[0]] if s else None
+        win.destroy()
+    barre = ttk.Frame(win)
+    barre.pack(pady=10)
+    ttk.Button(barre, text="OK", command=ok).pack(side="left", padx=4)
+    ttk.Button(barre, text="Annuler", command=win.destroy).pack(side="left", padx=4)
+    lb.bind("<Double-Button-1>", ok)
+    win.bind("<Return>", ok)
+    win.bind("<KP_Enter>", ok)
+    win.bind("<Escape>", lambda e: win.destroy())
+    _placer_fenetre(win, parent, 380)
+    win.grab_set()
+    win.wait_window()
+    return res["nom"]
+
+
+def lire_fichier_texte(chemin, parent=None):
+    """Contenu d'un fichier de données sous forme de texte (csv, txt, tsv, dat, ou classeur .xlsx). Un classeur de plusieurs feuilles
+    demande laquelle lire ; None si l'utilisateur annule. Lève ErreurDOE si le fichier est illisible."""
+    p = Path(chemin)
+    ext = p.suffix.lower()
+    if ext in (".xls", ".ods", ".xlsm"):
+        raise ErreurDOE("Format non pris en charge : enregistrer le classeur en .xlsx ou en .csv.")
+    if ext != ".xlsx":
+        try:
+            return decoder_texte(p.read_bytes())
+        except OSError as e:
+            raise ErreurDOE(str(e))
+    try:
+        import openpyxl
+    except ImportError:
+        raise ErreurDOE("Lecture .xlsx indisponible : installer openpyxl (Linux : sudo apt install -y python3-openpyxl ; Windows : pip install openpyxl) ou enregistrer le classeur en .csv.")
+    try:
+        wb = openpyxl.load_workbook(p, read_only=True, data_only=True)
+    except Exception as e:
+        raise ErreurDOE(f"Classeur illisible : {e}")
+    try:
+        noms = list(wb.sheetnames)
+        nom = noms[0]
+        if len(noms) > 1:
+            nom = choisir_feuille(parent, noms) if parent is not None else noms[0]
+            if nom is None:
+                return None
+        lignes = []
+        for row in wb[nom].iter_rows(values_only=True):
+            if row is None or all(c is None or str(c).strip() == "" for c in row):
+                continue
+            lignes.append("\t".join("" if c is None else (repr(c) if isinstance(c, float) else str(c)).replace("\t", " ").replace("\n", " ")
+                                    for c in row))
+    finally:
+        wb.close()
+    if not lignes:
+        raise ErreurDOE("La feuille choisie est vide.")
+    return "\n".join(lignes)
+
+
 def boite_dialogue(parent, titre, message, boutons=("OK",), defaut=0, details=None):
     """Boîte de dialogue à boutons personnalisés ; retourne l'indice du bouton choisi (le dernier si fermée)."""
     import tkinter as tk
@@ -1578,23 +1703,42 @@ class PanneauGraphiques:
                                    capture_output=True, text=True, **options_processus())
                 if r.returncode != 0:
                     raise RuntimeError((r.stderr or "échec PowerShell").strip().splitlines()[0])
-                messagebox.showinfo(TITRE, "Graphique copié\n\nColler avec Ctrl+V", parent=parent)
+                return
             except Exception as e:
                 messagebox.showerror(TITRE, f"Copie impossible : {e}\n\n« Enregistrer le graphique… » crée un fichier PNG à insérer.", parent=parent)
             return
-        for cmd in (["wl-copy", "--type", "image/png"], ["xclip", "-selection", "clipboard", "-t", "image/png"]):
-            if shutil.which(cmd[0]):
-                try:
-                    if cmd[0] == "wl-copy":
-                        with open(src, "rb") as f:
-                            subprocess.run(cmd, stdin=f, check=True, timeout=10)
-                    else:
-                        subprocess.Popen(cmd + ["-i", src], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)   # xclip reste actif pour servir le presse-papiers
-                    messagebox.showinfo(TITRE, "Graphique copié\n\nColler avec Ctrl+V", parent=parent)
-                    return
-                except Exception as e:
-                    messagebox.showerror(TITRE, f"Copie impossible : {e}", parent=parent)
-                    return
+        # Outil selon la session : wl-copy sous Wayland, xclip sous X11 ; en cas d'échec, l'autre outil est essayé
+        wl, xc = ["wl-copy", "--type", "image/png"], ["xclip", "-selection", "clipboard", "-t", "image/png"]
+        ordre = [wl, xc] if os.environ.get("WAYLAND_DISPLAY") else [xc, wl]
+        erreurs = []
+        for cmd in ordre:
+            if not shutil.which(cmd[0]):
+                continue
+            try:
+                if cmd[0] == "wl-copy":
+                    import tempfile
+                    with open(src, "rb") as f, tempfile.TemporaryFile() as err:
+                        r = subprocess.run(cmd, stdin=f, stdout=subprocess.DEVNULL, stderr=err, timeout=10)
+                        err.seek(0)
+                        msg = err.read().decode("utf-8", "replace").strip()
+                    if r.returncode != 0:
+                        raise RuntimeError(msg or f"code {r.returncode}")
+                else:
+                    pr = subprocess.Popen(cmd + ["-i", src], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)   # xclip reste actif pour servir le presse-papiers
+                    try:
+                        if pr.wait(timeout=1.5) != 0:     # xclip passe en arrière-plan (code 0) pour servir le presse-papiers
+                            raise RuntimeError(pr.stderr.read().decode("utf-8", "replace").strip() or f"code {pr.returncode}")
+                    except subprocess.TimeoutExpired:
+                        pass                             # encore actif au premier plan : il sert le presse-papiers
+                return
+            except Exception as e:
+                erreurs.append(f"{cmd[0]} : {e}")
+        if erreurs:
+            if not shutil.which("xclip") and not os.environ.get("WAYLAND_DISPLAY"):
+                erreurs.append("xclip n'est pas installé : sudo apt install -y xclip")
+            messagebox.showerror(TITRE, "Copie impossible :\n" + "\n".join(erreurs)
+                                 + "\n\n« Enregistrer le graphique… » crée un fichier PNG à insérer.", parent=parent)
+            return
         messagebox.showinfo(TITRE, "La copie dans le presse-papiers demande l'outil « xclip » (ou « wl-clipboard » sous Wayland) :\n"
                                    "sudo apt install -y xclip\n\nEn attendant, « Enregistrer le graphique… » crée un fichier PNG à insérer.", parent=parent)
 
@@ -2039,17 +2183,15 @@ class DialogueCollage:
     def ouvrir(self):
         from tkinter import filedialog, messagebox
         chemin = filedialog.askopenfilename(parent=self.win, title="Ouvrir un fichier de réponses",
-                                            filetypes=[("Texte et CSV", "*.txt *.csv *.tsv *.dat"), ("Tous les fichiers", "*.*")])
+                                            filetypes=[("Texte, CSV et classeur", "*.txt *.csv *.tsv *.dat *.xlsx"), ("Tous les fichiers", "*.*")])
         if not chemin:
             return
         try:
-            contenu = Path(chemin).read_bytes()
-            try:
-                texte = contenu.decode("utf-8-sig")
-            except UnicodeDecodeError:
-                texte = contenu.decode("latin-1")
-        except OSError as e:
+            texte = lire_fichier_texte(chemin, self.win)
+        except ErreurDOE as e:
             messagebox.showerror(TITRE, str(e), parent=self.win)
+            return
+        if texte is None:
             return
         self.texte.delete("1.0", "end")
         self.texte.insert("1.0", texte)
@@ -2306,6 +2448,21 @@ class Famille:
         self._lg(p, 8, "Graine (facultatif)", ttk.Entry(p, textvariable=self.opt["graine"], width=8))
         self._etat_options()
 
+    def _etat_fraction(self, actif):
+        """Fraction et générateurs : actifs seulement pour un plan fractionnaire ; sinon grisés et vides (pour ne pas afficher un nombre d'essais
+        qui contredit celui du plan choisi)."""
+        for w in (self.cb_frac, self.ent_gens):
+            try:
+                w.configure(state=("readonly" if w is self.cb_frac else "normal") if actif else "disabled")
+            except Exception:
+                pass
+        if actif:
+            if not self.opt["fraction"].get() and hasattr(self, "v_nb"):
+                self._calculer_fractions()
+        else:
+            self.opt["fraction"].set("")
+            self.opt["gens"].set("")
+
     def _etat_options(self):
         def etat(w, actif):
             try:
@@ -2315,12 +2472,10 @@ class Famille:
         if self.cle == "criblage":
             pb = self.opt["methode"].get().startswith("Plackett")
             etat(self.cb_essais, pb)
-            etat(self.cb_frac, not pb)
-            etat(self.ent_gens, not pb)
+            self._etat_fraction(not pb)
         elif self.cle == "factoriel":
             fr = self.opt["type"].get() == "Plan fractionnaire"
-            etat(self.cb_frac, fr)
-            etat(self.ent_gens, fr)
+            self._etat_fraction(fr)
             for ck in getattr(self, "cks_n3", []):
                 etat(ck, self.opt["type"].get() == TYPE_3N)
         elif self.cle == "surface":
@@ -2334,6 +2489,10 @@ class Famille:
             etat(self.ck_fa, t == "sommets")
 
     def _maj_fractions(self):
+        self._calculer_fractions()
+        self._etat_options()
+
+    def _calculer_fractions(self):
         if self.cle not in ("criblage", "factoriel"):
             return
         try:
@@ -3015,21 +3174,19 @@ class Famille:
         """Réintègre un plan exporté en CSV puis complété (réponses ajoutées dans une ou plusieurs colonnes) ; si le fichier décrit un autre plan
         (autres facteurs, autres essais), propose de remplacer le plan actuel par celui du fichier."""
         from tkinter import filedialog, messagebox
-        if self.plan is None and self.cle in ("taguchi", "melange"):
+        if self.plan is None and self.cle == "taguchi":
             messagebox.showinfo(TITRE, "Pour cette famille, générer d'abord le plan (mêmes facteurs et même graine que le fichier exporté).")
             return
         chemin = filedialog.askopenfilename(parent=self.app.root, title="Importer le plan complété",
-                                            filetypes=[("CSV et texte", "*.csv *.txt *.tsv"), ("Tous les fichiers", "*.*")])
+                                            filetypes=[("CSV, texte et classeur", "*.csv *.txt *.tsv *.xlsx"), ("Tous les fichiers", "*.*")])
         if not chemin:
             return
         try:
-            brut = Path(chemin).read_bytes()
-            try:
-                texte = brut.decode("utf-8-sig")
-            except UnicodeDecodeError:
-                texte = brut.decode("latin-1")
-        except OSError as e:
+            texte = lire_fichier_texte(chemin, self.app.root)
+        except ErreurDOE as e:
             messagebox.showerror(TITRE, str(e))
+            return
+        if texte is None:
             return
         self._importer_texte(texte)
 
@@ -3054,7 +3211,7 @@ class Famille:
     def _proposer_remplacement(self, texte, motif):
         """Le fichier décrit un autre plan que celui affiché : remplacement du plan par celui du fichier (après confirmation)."""
         from tkinter import messagebox
-        if self.cle in ("taguchi", "melange"):
+        if self.cle == "taguchi":
             messagebox.showerror(TITRE, motif + "\n\nPour cette famille, régénérer le plan avec les mêmes facteurs et la même graine que le fichier, puis importer.")
             return
         if boite_dialogue(self.app.root, TITRE, motif + "\n\nRemplacer le plan actuel (facteurs, essais et réponses saisies) par celui du fichier ?",
@@ -3594,14 +3751,16 @@ Chaque famille de plans suit les mêmes étapes, dans les sous-onglets :
      (double-clic dans une cellule marquée ✎, ou « Saisir ou coller des réponses… »). Des valeurs copiées depuis un tableur se collent aussi
      directement dans le tableau : clic droit sur une cellule de réponse, « Coller à partir de cette cellule » (une colonne ou un bloc de cellules),
      ou Ctrl+V après avoir sélectionné une ligne et choisi la réponse ; dans la fenêtre de saisie, clic droit ou bouton « Coller ».
-     Un plan exporté en CSV puis complété dans un tableur se réintègre par « Importer un plan complété… » (rattachement par ordre standard,
+     Un plan exporté en CSV puis complété dans un tableur se réintègre par « Importer un plan complété… » (fichier csv, txt, tsv ou classeur .xlsx ;
+     si le classeur a plusieurs feuilles, le programme demande laquelle lire ; rattachement par ordre standard,
      colonnes du plan reconnues et vérifiées). Si un plan est déjà affiché et que le fichier décrit un autre plan (autres facteurs, autres essais),
      le programme propose de le remplacer par celui du fichier (facteurs, essais, options et tableau « Facteurs » mis à jour) : les facteurs ne sont
      jamais pris pour des réponses. Avant un import, si le rapport en cours contient des informations, le programme demande s'il
      faut les conserver ou les effacer. Si le fichier correspond au plan affiché, seules les réponses sont ajoutées. 
      Sans plan affiché, le plan est reconstruit à partir du fichier (sans alias ni générateurs d'origine). 
      Les en-têtes d'autres logiciels sont reconnus (OrdreStd, OrdEssai, Blocs, PtCentr : 1 = point du plan, 0 = point central). 
-     Pour Taguchi et mélange, régénérer d'abord le plan avec les mêmes facteurs et la même graine.
+     Pour Taguchi, régénérer d'abord le plan avec les mêmes facteurs et la même graine. Pour un mélange, les composants sont reconnus dans
+     le fichier (colonnes dont la somme vaut 1 sur chaque ligne).
   2. Analyse : choisir la réponse et le modèle ; le programme fournit l'ANOVA, les effets, les graphiques, les équations et le diagnostic des résidus.
      Sans degré de liberté pour l'erreur, les effets sont évalués par la méthode de Lenth et les intervalles ne sont pas calculables.
   3. Graphiques du modèle (factoriel, surface, mélange) : lignes de niveau, surface 3D ou diagramme ternaire.
@@ -3843,6 +4002,7 @@ class Application:
         self.root = tk.Tk()
         self.root.withdraw()
         self.root.title(TITRE)
+        self._menu_edition_global()
         self.zones = []
         self.journal = []
         self.file = queue.Queue()
@@ -3963,6 +4123,73 @@ class Application:
         if sys.platform == "darwin":
             t.bind("<Control-Button-1>", ouvrir)
         t.bind("<Control-a>", lambda e: (tout(), "break")[1])
+
+    def _menu_edition_global(self):
+        """Clic droit sur n'importe quel champ de saisie ou zone de texte : Couper, Copier, Coller, Tout sélectionner
+        (grisés selon l'état du champ). Les zones qui ont leur propre menu le gardent."""
+        tk = self.tk
+        menu = tk.Menu(self.root, tearoff=0)
+        cible = {"w": None}
+
+        def lecture_seule(w):
+            try:
+                return str(w.cget("state")) in ("disabled", "readonly")
+            except tk.TclError:
+                return False
+
+        def agir(ev):
+            def f():
+                w = cible["w"]
+                if w is not None:
+                    try:
+                        w.focus_set()
+                        w.event_generate(ev)
+                    except tk.TclError:
+                        pass
+            return f
+
+        def tout():
+            w = cible["w"]
+            if w is None:
+                return
+            try:
+                if isinstance(w, tk.Text):
+                    w.tag_add("sel", "1.0", "end-1c")
+                else:
+                    w.select_range(0, "end")
+                w.focus_set()
+            except tk.TclError:
+                pass
+        menu.add_command(label="Couper", command=agir("<<Cut>>"))
+        menu.add_command(label="Copier", command=agir("<<Copy>>"))
+        menu.add_command(label="Coller", command=agir("<<Paste>>"))
+        menu.add_separator()
+        menu.add_command(label="Tout sélectionner", command=tout)
+
+        def ouvrir(e):
+            w = e.widget
+            cible["w"] = w
+            ro = lecture_seule(w)
+            if isinstance(w, tk.Text):
+                a_sel = bool(w.tag_ranges("sel"))
+            else:
+                try:
+                    a_sel = w.selection_present()
+                except (tk.TclError, AttributeError):
+                    a_sel = False
+            menu.entryconfigure("Couper", state="normal" if (a_sel and not ro) else "disabled")
+            menu.entryconfigure("Copier", state="normal" if a_sel else "disabled")
+            menu.entryconfigure("Coller", state="disabled" if ro else "normal")
+            if not isinstance(w, tk.Text) or not ro:
+                w.focus_set()
+            try:
+                menu.tk_popup(e.x_root, e.y_root)
+            finally:
+                menu.grab_release()
+            return "break"
+        for classe in ("Entry", "TEntry", "TCombobox", "Spinbox", "TSpinbox", "Text"):
+            for seq in ("<Button-3>",) + (("<Button-2>", "<Control-Button-1>") if sys.platform == "darwin" else ()):
+                self.root.bind_class(classe, seq, ouvrir)
 
     def statut(self, texte):
         self.v_statut.set(texte)

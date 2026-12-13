@@ -606,7 +606,11 @@ plan_melange <- function(par) {
   # centre global et points axiaux, dans le domaine défini par les bornes effectives
   Vc <- if (type == "sommets") sommets_extremes(L, U) else sommets_extremes(L, Ubord)
   centre <- if (is.null(Vc)) (L + (1 - sL) / q) else colMeans(Vc)
-  if (isTRUE(par$axiaux)) {
+  if (isTRUE(par$axiaux) && type == "sommets" && !is.null(Vc)) {
+    # domaine contraint : un point axial par sommet du domaine, à mi-chemin entre le centre et ce sommet
+    for (i in seq_len(nrow(Vc))) { pts <- rbind(pts, centre + 0.5 * (Vc[i, ] - centre)); types <- c(types, "Axial") }
+    lignes <- c(lignes, "Points axiaux ajoutés (un par sommet, à mi-chemin entre le centre et le sommet).")
+  } else if (isTRUE(par$axiaux)) {
     for (i in seq_len(q)) {
       d <- -centre; d[i] <- d[i] + 1
       t <- distance_max_rayon(centre, d, L, if (type == "sommets") U else Ubord)
