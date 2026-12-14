@@ -15,8 +15,9 @@
 #                openpyxl (facultatif, lecture des fichiers .xlsx)  sudo apt install -y python3-openpyxl
 #  Windows     : Python 3.11+ (avec Tcl/Tk), R >= 4.2 (ou dossier R-portable à côté du programme) avec jsonlite ; pip install pillow reportlab openpyxl (openpyxl : facultatif, lecture des fichiers .xlsx)
 #  Lancement   : python3 doe.py   (Windows : py doe.py)
-#  Auteur : Jean-François BRUNET – JFBConseils – Novembre 2026
-#  Rev.   :
+#  Auteur  : Jean-François BRUNET – JFBConseils – Novembre 2026
+#  Version : 0.10
+#  Rev.    : Décembre 2026 (validation)
 # =============================================================================
 
 import atexit
@@ -746,6 +747,22 @@ def plan_depuis_csv(famille, noms_facteurs, texte):
     if "Ordre_standard" not in cols:
         cols["Ordre_standard"] = list(range(1, len(rangees) + 1))
     meta = {}
+    if famille == "taguchi":
+        # chaque facteur est qualitatif : ses niveaux sont ceux du fichier (ordre croissant si numériques, ordre d'apparition sinon)
+        for f in facteurs:
+            if f.get("type") == "num":
+                texte_f = list(dict.fromkeys(c.strip() for c in (r[bas[f["nom"].lower()]] for r in rangees)))
+                texte_f.sort(key=lambda s: float(s.replace(",", ".")))
+                cols[f["nom"]] = [r[bas[f["nom"].lower()]].strip() for r in rangees]
+                nom_f = f["nom"]
+                f.clear()
+                f.update({"nom": nom_f, "niveaux": texte_f})
+            else:
+                f.pop("type", None)
+        if any(len(f["niveaux"]) < 2 for f in facteurs):
+            raise ErreurDOE("Un facteur du fichier ne prend qu'un seul niveau : ce n'est pas un plan de Taguchi.")
+        meta = {"famille": "taguchi", "tableau": "L" + str(len(rangees)), "colonnes": list(range(1, len(facteurs) + 1)),
+                "fictif": [False] * len(facteurs), "interactions": [], "niveaux": [f["niveaux"] for f in facteurs]}
     if famille == "melange":
         meta = {"famille": "melange", "type_plan": "importé", "bornes_bas": [f["bas"] for f in facteurs], "bornes_haut": [f["haut"] for f in facteurs]}
     multi = detecter_multiniveaux(cols, facteurs, len(rangees)) if famille == "factoriel" else None
@@ -2809,12 +2826,41 @@ class Famille:
         self.maj_formulaires()
         self.app.statut(f"Plan généré : {plan.n} essais.")
 
+    def reinitialiser_formulaire(self):
+        """Remet les facteurs (nombre, noms, niveaux) et les options de construction à leurs valeurs initiales."""
+        o = self.opt
+        for cle, val in (("rep", "1"), ("centres", "0"), ("blocs", "1"), ("graine", ""), ("methode", ""), ("nb_essais", "Automatique"), ("type", ""),
+                         ("fraction", ""), ("gens", ""), ("tableau", "Automatique"), ("nrep", "3"), ("alpha_mode", ALPHAS[0][0]), ("alpha", ""), ("degre", "2")):
+            o[cle].set(val)
+        o["alea"].set(True)
+        for cle in ("axiaux", "aretes", "faces"):
+            o[cle].set(False)
+        if self.cle == "criblage":
+            o["methode"].set("Plackett-Burman")
+        elif self.cle == "factoriel":
+            o["type"].set("Plan complet")
+        elif self.cle == "surface":
+            o["type"].set(TYPES_SURFACE[0][0])
+            o["centres"].set("")
+        elif self.cle == "melange":
+            o["type"].set(TYPES_MELANGE[0][0])
+            o["centres"].set("1")
+        self.interactions = []
+        self.lignes_fact = []
+        self.v_nb.set(str(self.cfg["defaut"]))
+        self._maj_nb()                               # recrée les lignes de facteurs avec les noms et valeurs par défaut
+        if self.cle in ("criblage", "factoriel"):
+            self._maj_fractions()
+        else:
+            self._etat_options()
+
     def effacer_plan(self):
-        if self.plan is None:
-            return
-        if boite_dialogue(self.app.root, TITRE, "Effacer le plan et les réponses saisies ?", ("Effacer", "Annuler"), defaut=1) != 0:
+        if boite_dialogue(self.app.root, TITRE, "Effacer le plan et les réponses saisies, et remettre les facteurs et les options à leurs valeurs initiales ?",
+                          ("Effacer", "Annuler"), defaut=1) != 0:
             return
         self.plan = None
+        self.reinitialiser_formulaire()
+        self.dernier_optimum = None
         self.afficher_plan()
         self.maj_formulaires()
 
@@ -3174,9 +3220,6 @@ class Famille:
         """Réintègre un plan exporté en CSV puis complété (réponses ajoutées dans une ou plusieurs colonnes) ; si le fichier décrit un autre plan
         (autres facteurs, autres essais), propose de remplacer le plan actuel par celui du fichier."""
         from tkinter import filedialog, messagebox
-        if self.plan is None and self.cle == "taguchi":
-            messagebox.showinfo(TITRE, "Pour cette famille, générer d'abord le plan (mêmes facteurs et même graine que le fichier exporté).")
-            return
         chemin = filedialog.askopenfilename(parent=self.app.root, title="Importer le plan complété",
                                             filetypes=[("CSV, texte et classeur", "*.csv *.txt *.tsv *.xlsx"), ("Tous les fichiers", "*.*")])
         if not chemin:
@@ -3211,9 +3254,6 @@ class Famille:
     def _proposer_remplacement(self, texte, motif):
         """Le fichier décrit un autre plan que celui affiché : remplacement du plan par celui du fichier (après confirmation)."""
         from tkinter import messagebox
-        if self.cle == "taguchi":
-            messagebox.showerror(TITRE, motif + "\n\nPour cette famille, régénérer le plan avec les mêmes facteurs et la même graine que le fichier, puis importer.")
-            return
         if boite_dialogue(self.app.root, TITRE, motif + "\n\nRemplacer le plan actuel (facteurs, essais et réponses saisies) par celui du fichier ?",
                           ("Remplacer", "Annuler"), defaut=1) != 0:
             return
@@ -3248,10 +3288,16 @@ class Famille:
                     o["type"].set("Plan complet" if deduit["complet"] else "Plan fractionnaire")
                 self._maj_fractions()
                 self.maj_formulaires()
+            if self.cle == "taguchi":
+                nr = len([c for c in plan.cols if c not in SYSTEME and c not in plan.noms_facteurs])
+                self.opt["nrep"].set(str(max(1, nr)))
+                self.opt["tableau"].set("Automatique")
             lib = []
-            if deduit.get("rep"):
+            if self.cle == "taguchi":
+                lib.append(f"{len(plan.facteurs)} facteur(s) à niveaux " + " / ".join(str(len(f["niveaux"])) for f in plan.facteurs) + f", {plan.n} essais")
+            if deduit.get("rep") and self.cle != "taguchi":
                 lib.append(f"{deduit['rep']} répétition(s)")
-            if "centres" in deduit and self.cle != "surface":
+            if "centres" in deduit and self.cle not in ("surface", "taguchi"):
                 lib.append(f"{deduit['centres']} point(s) central(aux)")
             if deduit.get("blocs", 1) > 1:
                 lib.append(f"{deduit['blocs']} blocs")
@@ -3759,7 +3805,7 @@ Chaque famille de plans suit les mêmes étapes, dans les sous-onglets :
      faut les conserver ou les effacer. Si le fichier correspond au plan affiché, seules les réponses sont ajoutées. 
      Sans plan affiché, le plan est reconstruit à partir du fichier (sans alias ni générateurs d'origine). 
      Les en-têtes d'autres logiciels sont reconnus (OrdreStd, OrdEssai, Blocs, PtCentr : 1 = point du plan, 0 = point central). 
-     Pour Taguchi, régénérer d'abord le plan avec les mêmes facteurs et la même graine. Pour un mélange, les composants sont reconnus dans
+     Pour Taguchi, le plan est reconstruit depuis le fichier (facteurs et niveaux lus dans les colonnes). Pour un mélange, les composants sont reconnus dans
      le fichier (colonnes dont la somme vaut 1 sur chaque ligne).
   2. Analyse : choisir la réponse et le modèle ; le programme fournit l'ANOVA, les effets, les graphiques, les équations et le diagnostic des résidus.
      Sans degré de liberté pour l'erreur, les effets sont évalués par la méthode de Lenth et les intervalles ne sont pas calculables.

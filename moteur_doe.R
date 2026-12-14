@@ -555,7 +555,7 @@ analyser_modele <- function(ctx, par) {
     if (mod$df > 0) {
       tcrit <- stats::qt(1 - alpha / 2, mod$df)
       pas_bloc <- !vapply(mod$termes, function(t) isTRUE(est_hors_effet(t)), TRUE)
-      figures <- c(figures, fig_pareto(ctx$dossier, "01_pareto.png", labels[pas_bloc], abs(mod$tval[(off + 1):mod$p])[pas_bloc], tcrit, "Diagramme de Pareto des effets standardisés", "|t| du coefficient", ech,
+      figures <- c(figures, fig_pareto(ctx$dossier, "01_pareto.png", labels[pas_bloc], abs(mod$tval[(off + 1):mod$p])[pas_bloc], tcrit, paste0("Diagramme de Pareto des effets standardisés — ", B$reponse), "|t| du coefficient", ech,
                                         ligne_lib = sprintf("t critique = %s (α = %s)", fr(tcrit), fr(alpha, 3))))
     }
     figures <- c(figures, fig_effets_principaux_3n(ctx, y, B, "03_effets_principaux.png"))
@@ -563,14 +563,14 @@ analyser_modele <- function(ctx, par) {
     if (!is.null(fi)) figures <- c(figures, fi)
   } else if (ctx$famille %in% c("criblage", "factoriel")) {
     if (!is.null(lth)) {
-      f <- fig_pareto(ctx$dossier, "01_pareto.png", lab_l, abs(ef[!est_c]), lth$me, "Diagramme de Pareto des effets (méthode de Lenth)", "Effet absolu", ech, ligne_lib = sprintf("Marge d'erreur = %s", fr(lth$me)))
+      f <- fig_pareto(ctx$dossier, "01_pareto.png", lab_l, abs(ef[!est_c]), lth$me, paste0("Diagramme de Pareto des effets (méthode de Lenth) — ", B$reponse), "Effet absolu", ech, ligne_lib = sprintf("Marge d'erreur = %s", fr(lth$me)))
       figures <- c(figures, f)
       figures <- c(figures, fig_daniel(ctx$dossier, "02_daniel.png", lab_l, ef[!est_c], abs(ef[!est_c]) > lth$me, ech))
     } else if (mod$df > 0) {
       tcrit <- stats::qt(1 - alpha / 2, mod$df)
       ef_t <- abs(mod$tval[(off + 1):mod$p])
       pas_bloc <- !vapply(mod$termes, function(t) isTRUE(est_hors_effet(t)), TRUE)       # les blocs ne sont pas des facteurs : absents du Pareto
-      figures <- c(figures, fig_pareto(ctx$dossier, "01_pareto.png", labels[pas_bloc], ef_t[pas_bloc], tcrit, "Diagramme de Pareto des effets standardisés", "|t| de l'effet", ech,
+      figures <- c(figures, fig_pareto(ctx$dossier, "01_pareto.png", labels[pas_bloc], ef_t[pas_bloc], tcrit, paste0("Diagramme de Pareto des effets standardisés — ", B$reponse), "|t| de l'effet", ech,
                                         ligne_lib = sprintf("t critique = %s (α = %s)", fr(tcrit), fr(alpha, 3))))
       est_c <- vapply(mod$termes, est_hors_effet, TRUE)
       ef <- 2 * mod$coef[(off + 1):mod$p]
@@ -585,7 +585,7 @@ analyser_modele <- function(ctx, par) {
   } else if (ctx$famille == "surface") {
     if (mod$df > 0) {
       tcrit <- stats::qt(1 - alpha / 2, mod$df)
-      figures <- c(figures, fig_pareto(ctx$dossier, "01_pareto.png", labels, abs(mod$tval[(off + 1):mod$p]), tcrit, "Diagramme de Pareto des effets standardisés", "|t| du coefficient", ech,
+      figures <- c(figures, fig_pareto(ctx$dossier, "01_pareto.png", labels, abs(mod$tval[(off + 1):mod$p]), tcrit, paste0("Diagramme de Pareto des effets standardisés — ", B$reponse), "|t| du coefficient", ech,
                                         ligne_lib = sprintf("t critique = %s (α = %s)", fr(tcrit), fr(alpha, 3))))
     }
     figures <- c(figures, fig_effets_modele(ctx, B, "03_effets_principaux.png"))
