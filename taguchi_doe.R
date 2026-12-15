@@ -17,7 +17,11 @@ rsb_essais <- function(Y, type) {
   if (type == "plus_petit") return(list(moy = moy, s = sqrt(s2), rsb = -10 * log10(rowMeans(Y^2, na.rm = TRUE))))
   if (any(n < 2)) stop("Ce type de rapport signal/bruit exige au moins deux réponses par essai (plusieurs colonnes de réponses ou répétitions).", call. = FALSE)
   if (any(!is.finite(s2) | s2 <= 0)) stop("Un essai a une dispersion nulle : le rapport signal/bruit n'est pas défini.", call. = FALSE)
-  if (type == "nominal_1") { if (any(moy == 0)) stop("Une moyenne est nulle : rapport signal/bruit non défini.", call. = FALSE); return(list(moy = moy, s = sqrt(s2), rsb = 10 * log10(moy^2 / s2))) }
+  if (type == "nominal_1") { if (any(moy == 0)) stop("Une moyenne est nulle : rapport signal/bruit non défini.", call. = FALSE); 
+    # Même définition que Minitab : 10 log10((moyenne² - s²/n) / s²) (correction du biais de la moyenne au carré)
+    num <- moy^2 - s2 / n
+    if (any(num <= 0)) stop("Un essai a une moyenne trop faible devant sa dispersion : rapport signal/bruit non défini.", call. = FALSE)
+    return(list(moy = moy, s = sqrt(s2), rsb = 10 * log10(num / s2))) }
   list(moy = moy, s = sqrt(s2), rsb = -10 * log10(s2))
 }
 

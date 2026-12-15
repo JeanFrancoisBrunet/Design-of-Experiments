@@ -368,7 +368,10 @@ tableau_anova <- function(ctx, mod, y, groupes_ordre = NULL) {
   nt <- length(mod$termes)
   sources <- character(0); ddl <- numeric(0); ss <- numeric(0)
   add <- function(nom, d, s) { sources <<- c(sources, nom); ddl <<- c(ddl, d); ss <<- c(ss, s) }
-  add("Modèle", mod$p - off, tss - mod$rss)
+  # Mélange (modèle sans constante) : la somme des carrés du modèle est centrée,
+  # donc ses degrés de liberté valent p - 1 (et non p).
+  melange_sc <- !mod$intercept && identical(ctx$famille, "melange")
+  add("Modèle", if (melange_sc) mod$p - 1 else mod$p - off, tss - mod$rss)
   if (nt > 0) {
     grp <- vapply(mod$termes, function(t) t$groupe, "")
     ordre_g <- unique(grp)
@@ -376,7 +379,14 @@ tableau_anova <- function(ctx, mod, y, groupes_ordre = NULL) {
       ix <- which(grp == g)
       if (identical(g, "Courbure")) next
       ssg <- rss_sans(mod$M, mod$y, off + ix) - mod$rss
-      add(g, length(ix), ssg)
+      dg <- length(ix)
+      if (melange_sc && identical(g, "Mélange linéaire")) {
+        # somme des carrés séquentielle du mélange linéaire, centrée : (k - 1) ddl
+        ixq <- setdiff(seq_len(nt), ix)
+        ssg <- tss - rss_sans(mod$M, mod$y, off + ixq)
+        dg <- length(ix) - 1
+      }
+      add(g, dg, ssg)
       for (i in ix) add(paste0("   ", mod$termes[[i]]$label), 1, rss_sans(mod$M, mod$y, off + i) - mod$rss)
     }
     if ("Courbure" %in% grp) { i <- which(grp == "Courbure"); add("Courbure", 1, rss_sans(mod$M, mod$y, off + i) - mod$rss) }
