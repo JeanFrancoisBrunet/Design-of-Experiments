@@ -57,6 +57,23 @@ SYSTEME = ("Ordre_essai", "Ordre_standard", "Bloc", "Type_point")      # colonne
 RESERVES = {c.lower() for c in SYSTEME}
 
 
+def basculer_selection(lb):
+    """Listbox à sélection multiple : un clic sur une ligne la sélectionne, un second clic la désélectionne."""
+    def clic(ev):
+        i = lb.nearest(ev.y)
+        if i < 0 or i >= lb.size():
+            return "break"
+        if lb.selection_includes(i):
+            lb.selection_clear(i)
+        else:
+            lb.selection_set(i)
+        lb.focus_set()
+        return "break"
+    lb.bind("<Button-1>", clic)
+    lb.bind("<Double-Button-1>", clic)
+    lb.bind("<B1-Motion>", lambda ev: "break")
+
+
 class ErreurDOE(Exception):
     """Erreur destinée à l'utilisateur (message lisible)."""
 
@@ -118,7 +135,7 @@ def fmt_nombre(v, chiffres=5):
 
 LIBELLES = {"p_value": "p-value", "Contribution_pct": "Contribution (%)", "Contribution_pure_pct": "Contribution pure (%)",
             "IC_inf": "IC inf.", "IC_sup": "IC sup.", "Valeur_codée": "Valeur codée", "Valeur_réelle": "Valeur réelle",
-            "RSB": "RSB (dB)", "t_Lenth": "t de Lenth", "Somme_carrés": "Somme des carrés", "Carré_moyen": "Carré moyen",
+            "RSB": "RSB (dB)", "t_Lenth": "t de Lenth", "Somme_carrés_séq": "SomCar séquentielle", "Somme_carrés": "Somme des carrés", "Carré_moyen": "Carré moyen",
             "Erreur_type": "Erreur type", "Ecart_type": "Écart-type", "Écart_type": "Écart-type"}
 
 
@@ -748,7 +765,7 @@ def plan_depuis_csv(famille, noms_facteurs, texte):
         cols["Ordre_standard"] = list(range(1, len(rangees) + 1))
     meta = {}
     if famille == "taguchi":
-        # chaque facteur est qualitatif : ses niveaux sont ceux du fichier (ordre croissant si numériques, ordre d'apparition sinon)
+        # chaque facteur est qualitatif : ses niveaux sont ceux du fichier (ordre croissant si numériques, ordre alphabétique sinon, comme Minitab)
         for f in facteurs:
             if f.get("type") == "num":
                 texte_f = list(dict.fromkeys(c.strip() for c in (r[bas[f["nom"].lower()]] for r in rangees)))
@@ -759,6 +776,7 @@ def plan_depuis_csv(famille, noms_facteurs, texte):
                 f.update({"nom": nom_f, "niveaux": texte_f})
             else:
                 f.pop("type", None)
+                f["niveaux"] = sorted(f["niveaux"], key=lambda s: [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", s)])
         if any(len(f["niveaux"]) < 2 for f in facteurs):
             raise ErreurDOE("Un facteur du fichier ne prend qu'un seul niveau : ce n'est pas un plan de Taguchi.")
         meta = {"famille": "taguchi", "tableau": "L" + str(len(rangees)), "colonnes": list(range(1, len(facteurs) + 1)),
@@ -3357,8 +3375,14 @@ class Famille:
         cad.pack(fill="x", padx=6, pady=6)
         if self.cle == "taguchi":
             ttk.Label(cad, text="Réponses utilisées\n(sélection multiple)").grid(row=0, column=0, padx=6, pady=4, sticky="ne")
-            self.lb_rep = tk.Listbox(cad, selectmode="extended", height=4, width=22, exportselection=False)
-            self.lb_rep.grid(row=0, column=1, rowspan=3, padx=4, pady=4, sticky="w")
+            cadre_rep = ttk.Frame(cad)
+            cadre_rep.grid(row=0, column=1, rowspan=3, padx=4, pady=4, sticky="w")
+            self.lb_rep = tk.Listbox(cadre_rep, selectmode="multiple", height=4, width=22, exportselection=False)
+            asc_rep = ttk.Scrollbar(cadre_rep, orient="vertical", command=self.lb_rep.yview)
+            self.lb_rep.configure(yscrollcommand=asc_rep.set)
+            basculer_selection(self.lb_rep)
+            self.lb_rep.pack(side="left", fill="y")
+            asc_rep.pack(side="left", fill="y")
             ttk.Label(cad, text="Type de rapport signal/bruit").grid(row=0, column=2, padx=(14, 4), sticky="e")
             ttk.Combobox(cad, textvariable=self.v_rsb, state="readonly", width=38, values=[l for l, _ in TYPES_RSB]).grid(row=0, column=3, sticky="w")
             ttk.Checkbutton(cad, text="Regrouper automatiquement les termes non significatifs (erreur)", variable=self.v_regroup).grid(row=1, column=2, columnspan=2, sticky="w", padx=(14, 4))
@@ -3373,6 +3397,16 @@ class Famille:
             self.cb_modele.grid(row=0, column=3, sticky="w")
             ttk.Checkbutton(cad, text="Réduire le modèle (élimination pas à pas des termes dont la p-value dépasse le risque α)",
                             variable=self.v_reduire).grid(row=1, column=0, columnspan=4, sticky="w", padx=6)
+            ttk.Label(cad, text="Covariable(s)\n(facultatif)").grid(row=0, column=4, padx=(14, 4), pady=4, sticky="ne")
+            # sélection « multiple » : un clic sélectionne, un second clic désélectionne ; ascenseur si la liste est longue
+            cadre_cov = ttk.Frame(cad)
+            cadre_cov.grid(row=0, column=5, rowspan=3, padx=4, pady=4, sticky="w")
+            self.lb_cov = tk.Listbox(cadre_cov, selectmode="multiple", height=3, width=20, exportselection=False)
+            asc_cov = ttk.Scrollbar(cadre_cov, orient="vertical", command=self.lb_cov.yview)
+            self.lb_cov.configure(yscrollcommand=asc_cov.set)
+            basculer_selection(self.lb_cov)
+            self.lb_cov.pack(side="left", fill="y")
+            asc_cov.pack(side="left", fill="y")
             if self.cle == "melange":
                 ttk.Checkbutton(cad, text="Utiliser les pseudo-composants (bornes inférieures retranchées)", variable=self.v_pseudo).grid(row=2, column=0, columnspan=4, sticky="w", padx=6)
         ttk.Button(cad, text="Analyser", command=self.analyser).grid(row=3, column=0, padx=6, pady=6, sticky="w")
@@ -3390,7 +3424,17 @@ class Famille:
              "alpha_sortie": self.app._alpha()}
         if self.cle == "melange":
             p["pseudo"] = bool(self.v_pseudo.get())
+        cov = [c for c in self._covariables() if c != r]
+        if cov:
+            p["covariables"] = cov
         return p
+
+    def _covariables(self):
+        """Colonnes numériques du plan (hors facteurs) retenues comme covariables dans la liste de l'onglet Analyse."""
+        lb = getattr(self, "lb_cov", None)
+        if lb is None:
+            return []
+        return [lb.get(i) for i in lb.curselection()]
 
     def _params_taguchi(self):
         if self.plan is None:
@@ -3712,6 +3756,9 @@ class Famille:
         p = {"modele": code_de(self.v_modele.get(), self._modeles()), "reduire": bool(self.v_reduire.get()), "alpha_sortie": self.app._alpha()}
         if self.cle == "melange":
             p["pseudo"] = bool(self.v_pseudo.get())
+        cov = self._covariables()
+        if cov:
+            p["covariables"] = cov
         return p
 
     # ------------------------------------------------------------------ synchronisation des formulaires
@@ -3749,6 +3796,15 @@ class Famille:
                     self.lb_rep.selection_set(i)
         elif self.v_rep.get() not in reps:
             self.v_rep.set(reps[0] if reps else "")
+        lb = getattr(self, "lb_cov", None)
+        if lb is not None:
+            sel = [lb.get(i) for i in lb.curselection()]
+            lb.delete(0, "end")
+            for r in reps:
+                lb.insert("end", r)
+            for i, r in enumerate(reps):
+                if r in sel:
+                    lb.selection_set(i)
         self._maj_axes()
         self._maj_prevision()
         self._maj_optim()
@@ -3983,6 +4039,16 @@ Blocs (criblage fractionnaire et factoriel) :
 Risque α et réduction du modèle :
   Le risque α indiqué en haut de la fenêtre est unique : il s'applique aux tests, aux intervalles et au seuil de la réduction du modèle
   (la case « Réduire le modèle » est présente dans les analyses de criblage, factoriel, surface et mélange).
+
+Covariables :
+  Une covariable est une variable numérique mesurée à chaque essai, que l'on ne règle pas mais qui peut influencer la réponse.
+  Pour en utiliser une, coller ou importer la colonne avec les réponses, puis la sélectionner dans la liste « Covariable(s) »
+  de l'onglet « 2. Analyse » (sélection multiple). Elle entre dans le modèle comme un terme à part, sans interaction ni niveaux : son coefficient
+  est exprimé dans l'unité de la covariable. Elle figure dans l'ANOVA (ligne « Covariables »), dans les coefficients et dans l'équation, mais pas
+  dans le Pareto ni dans les graphiques d'effets. Elle peut être retirée à la réduction du modèle si elle n'est pas significative.
+  Quand le modèle initial est saturé (aucun degré de liberté pour l'erreur), le programme retire d'abord le terme qui contribue le moins, en
+  respectant la hiérarchie, jusqu'à retrouver un degré de liberté, puis applique la réduction pas à pas habituelle. Les prévisions et
+  l'optimisation fixent la covariable à sa valeur moyenne.
 
 
 Graine : la graine est un nombre entier qui initialise le tirage au hasard de l'ordre d'exécution.

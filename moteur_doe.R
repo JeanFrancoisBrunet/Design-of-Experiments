@@ -38,11 +38,13 @@ charger_contexte <- function(dossier, par) {
   noms <- vapply(fac, function(f) as.character(f$nom), "")
   famille <- meta$famille
   reps <- as.character(unlist(meta$reponses))
+  covs <- intersect(as.character(unlist(par$covariables)), reps)      # covariables : colonnes numériques du plan, hors facteurs
   for (j in seq_along(fac)) {
     if (famille == "taguchi" || identical(fac[[j]]$type, "cat")) next
     plan[[noms[j]]] <- suppressWarnings(as.numeric(plan[[noms[j]]]))
   }
   for (r in reps) if (r %in% names(plan)) plan[[r]] <- suppressWarnings(as.numeric(plan[[r]]))
+  if (length(covs) && famille == "taguchi") covs <- character(0)
   blocs <- NULL
   if ("Bloc" %in% names(plan) && famille %in% c("criblage", "factoriel")) {
     b <- as.character(plan[["Bloc"]])
@@ -50,7 +52,7 @@ charger_contexte <- function(dossier, par) {
   }
   nbniv <- vapply(fac, function(f) as.integer(f$nb_niveaux %||% 2), 1L)
   ctx <- list(nbniv = nbniv, trois = famille == "factoriel" && any(nbniv == 3L), plan = plan, fac = fac, noms = noms, k = length(noms), famille = famille, reps = reps, meta = meta, blocs = blocs,
-              ech = as.numeric(par$echelle %||% 1), alpha = as.numeric(par$alpha_test %||% 0.05), dossier = dossier)
+              covs = covs, ech = as.numeric(par$echelle %||% 1), alpha = as.numeric(par$alpha_test %||% 0.05), dossier = dossier)
   if (famille == "melange") {
     ctx$L <- vapply(fac, function(f) as.numeric(f$bas %||% 0), 1)
     ctx$U <- vapply(fac, function(f) as.numeric(f$haut %||% 1), 1)
@@ -140,7 +142,12 @@ termes_blocs <- function(ctx) {
   lapply(niv[-length(niv)], function(v) list(expo = integer(ctx$k), label = sprintf("Bloc %s", v), groupe = "Blocs", fn = NULL, special = "bloc", niveau = v, ref = ref))
 }
 
-est_hors_effet <- function(t) !is.null(t$special) && t$special %in% c("courbure", "bloc")
+termes_covariables <- function(ctx) {
+  lapply(ctx$covs, function(nm) list(expo = integer(ctx$k), label = nm, groupe = "Covariables", fn = NULL, special = "covariable",
+                                     moy = mean(ctx$plan[[nm]], na.rm = TRUE)))
+}
+
+est_hors_effet <- function(t) !is.null(t$special) && t$special %in% c("courbure", "bloc", "covariable")
 
 matrice_termes <- function(termes, X, intercept = TRUE) {
   n <- nrow(X)
@@ -148,6 +155,7 @@ matrice_termes <- function(termes, X, intercept = TRUE) {
   for (i in seq_along(termes)) {
     t <- termes[[i]]
     M[, i] <- if (identical(t$special, "bloc")) { b <- attr(X, "bloc"); if (is.null(b)) rep(0, n) else as.numeric(b == t$niveau) - as.numeric(b == t$ref) }
+              else if (identical(t$special, "covariable")) { cv <- attr(X, "cov"); if (is.null(cv) || is.null(cv[[t$label]]) || length(cv[[t$label]]) != n) rep(t$moy, n) else as.numeric(cv[[t$label]]) }
               else if (identical(t$special, "courbure")) as.numeric(rowSums(abs(X)) < 1e-9)
               else if (!is.null(t$fn)) t$fn(X)
               else { idx <- which(t$expo > 0); if (!length(idx)) rep(1, n) else apply(X[, idx, drop = FALSE]^matrix(t$expo[idx], n, length(idx), byrow = TRUE), 1, prod) }
@@ -161,6 +169,7 @@ est_requis <- function(termes, i, retenus, famille) {
   t <- termes[[i]]
   if (famille == "melange") return(identical(t$groupe, "Mélange linéaire"))
   if (identical(t$special, "bloc")) return(TRUE)          # les blocs sont toujours conservés
+  if (identical(t$special, "covariable")) return(FALSE)   # une covariable peut être retirée si elle n'est pas significative
   if (identical(t$special, "courbure")) return(FALSE)
   for (j in setdiff(retenus, i)) {
     u <- termes[[j]]
@@ -254,6 +263,19 @@ reduire_modele <- function(ctx, termes, X, y, alpha_out, intercept = TRUE) {
   repeat {
     mod <- ajuster(courant, X, y, intercept)
     courant <- mod$termes                               # termes aliasés déjà écartés
+    if (mod$df <= 0 && length(ctx$covs) && mod$p > 1L) {
+      # modèle saturé avec covariable : on retire d'abord le terme qui contribue le moins (somme des carrés ajustée), en respectant la hiérarchie,
+      # jusqu'à retrouver un degré de liberté pour l'erreur, puis la réduction pas à pas habituelle s'applique
+      off <- if (intercept) 1L else 0L
+      ssa <- mod$coef[(off + 1):mod$p]^2 / diag(mod$XtXi)[(off + 1):mod$p]
+      retenus <- seq_along(courant)
+      cand <- which(vapply(retenus, function(i) !est_requis(courant, i, retenus, ctx$famille), TRUE))
+      if (!length(cand)) { note <- "Aucun degré de liberté pour l'erreur : le modèle ne peut pas être réduit."; break }
+      pire <- cand[which.min(ssa[cand])]
+      etapes[[length(etapes) + 1]] <- list(terme = courant[[pire]]$label, p = NA_real_)
+      courant <- courant[-pire]
+      next
+    }
     if (mod$df <= 0) {
       # pas d'erreur estimable : sélection par la méthode de Lenth (effets à deux niveaux seulement)
       if (ctx$famille %in% c("criblage", "factoriel") && !isTRUE(ctx$trois)) {
@@ -299,9 +321,15 @@ preparer_modele <- function(ctx, reponse, modele, reduire, alpha_out, courbure_a
   ok <- !is.na(y)
   if (any(is.na(X[ok, ]))) stop("Valeurs de facteurs manquantes ou invalides dans le plan.", call. = FALSE)
   if (!is.null(ctx$blocs)) attr(X, "bloc") <- ctx$blocs
+  if (length(ctx$covs)) {
+    if (reponse %in% ctx$covs) stop("La réponse analysée ne peut pas être aussi une covariable.", call. = FALSE)
+    attr(X, "cov") <- ctx$plan[ctx$covs]
+    for (nm in ctx$covs) y[is.na(ctx$plan[[nm]])] <- NA_real_
+    ok <- !is.na(y)
+  }
   courbure <- courbure_auto && ctx$famille %in% c("criblage", "factoriel") && !isTRUE(ctx$trois) && any(rowSums(abs(X)) < 1e-9 & ok) && any(rowSums(abs(X)) > 1e-9 & ok) &&
     !any(vapply(ctx$fac, function(f) identical(f$type, "cat"), TRUE))
-  termes <- c(termes_blocs(ctx), generer_termes(ctx, modele, courbure))
+  termes <- c(termes_blocs(ctx), termes_covariables(ctx), generer_termes(ctx, modele, courbure))
   intercept <- ctx$famille != "melange"
   red <- NULL
   complet <- ajuster(termes, X, y, intercept)
@@ -338,13 +366,87 @@ equation_reelle <- function(ctx, B) {
     off <- if (mod$intercept) 1L else 0L
     fitted <- fitted - as.vector(mod$M[, off + ib, drop = FALSE] %*% mod$coef[off + ib]); termes <- termes[-ib]
   }
+  # covariables : leur contribution (coefficient inchangé, variable non centrée) est retirée puis rajoutée à sa place
+  icv <- which(vapply(termes, function(t) identical(t$special, "covariable"), TRUE))
+  off <- if (mod$intercept) 1L else 0L
+  cov_coef <- NULL
+  if (length(icv)) {
+    ib0 <- which(vapply(mod$termes, function(t) identical(t$special, "bloc"), TRUE))
+    pos <- setdiff(seq_along(mod$termes), ib0)[icv]
+    cov_coef <- mod$coef[off + pos]
+    fitted <- fitted - as.vector(mod$M[, off + pos, drop = FALSE] %*% cov_coef); termes <- termes[-icv]
+  }
   if (any(vapply(termes, function(t) !is.null(t$fn) || !is.null(t$special), TRUE))) return(NULL)
   d <- decoder_reel(ctx, B$X[B$mod$ok, , drop = FALSE])
   Xr <- as.matrix(d); colnames(Xr) <- ctx$noms
   Mr <- matrice_termes(termes, Xr, mod$intercept)
   fit <- ols(Mr, fitted)
   if (any(!is.finite(fit$coef)) || sqrt(fit$rss / max(1, length(fitted))) > 1e-6 * (1 + sd(fitted))) return(NULL)
-  fit$coef
+  cf <- fit$coef
+  if (length(icv)) {
+    tot <- length(termes) + length(icv); res <- numeric(tot); cvpos <- icv
+    res[cvpos] <- cov_coef; res[setdiff(seq_len(tot), cvpos)] <- cf[(off + 1):length(cf)]
+    cf <- c(if (mod$intercept) cf[1], res)
+  }
+  cf
+}
+
+# Équations en unités réelles pour un modèle contenant des facteurs qualitatifs (2 niveaux, codés −1 / +1) :
+# une équation par combinaison de niveaux des facteurs qualitatifs, en fonction des seuls facteurs quantitatifs
+# (et des covariables, dont le coefficient est inchangé). Calcul exact : on fixe le niveau qualitatif dans le polynôme codé,
+# puis on convertit en unités réelles en ré-ajustant les mêmes monômes sur une grille de points.
+equations_niveaux <- function(ctx, B) {
+  mod <- B$mod
+  catj <- which(vapply(ctx$fac, function(f) identical(f$type, "cat"), TRUE))
+  if (!length(catj) || identical(ctx$famille, "melange")) return(NULL)
+  numj <- setdiff(seq_len(ctx$k), catj)
+  if (!length(numj)) return(NULL)
+  termes <- mod$termes; off <- if (mod$intercept) 1L else 0L; coef <- mod$coef
+  est_bloc <- vapply(termes, function(t) identical(t$special, "bloc"), TRUE)
+  est_cov <- vapply(termes, function(t) identical(t$special, "covariable"), TRUE)
+  autres <- vapply(termes, function(t) !is.null(t$fn) || (!is.null(t$special) && !(t$special %in% c("bloc", "covariable"))), TRUE)
+  if (any(autres)) return(NULL)
+  mono <- which(!est_bloc & !est_cov); icv <- which(est_cov)
+  m <- max(1L, unlist(lapply(termes[mono], function(t) t$expo[numj])))
+  niv <- seq(-1, 1, length.out = max(3L, m + 1L))
+  G <- as.matrix(expand.grid(rep(list(niv), length(numj))))
+  Xc <- matrix(0, nrow(G), ctx$k); Xc[, numj] <- G
+  Xr <- as.matrix(decoder_reel(ctx, Xc))
+  for (j in catj) Xr[, j] <- 0
+  Xr <- matrix(as.numeric(Xr), nrow(G), ctx$k)
+  etiq <- function(e) paste(unlist(lapply(which(e > 0), function(j) rep(ctx$noms[j], e[j]))), collapse = "*")
+  combos <- as.matrix(expand.grid(rep(list(c(-1, 1)), length(catj))))
+  out <- character(0)
+  for (r in seq_len(nrow(combos))) {
+    cc <- combos[r, ]
+    c0 <- if (mod$intercept) coef[1] else 0
+    mon <- list()
+    for (i in mono) {
+      e <- termes[[i]]$expo; cf <- coef[off + i] * prod(cc^e[catj]); e2 <- e; e2[catj] <- 0L
+      if (all(e2 == 0)) { c0 <- c0 + cf; next }
+      for (dv in split(as.matrix(expand.grid(lapply(e2, function(x) 0:x))), seq_len(prod(e2 + 1L)))) {   # diviseurs : hiérarchie
+        dv <- as.integer(dv); if (all(dv == 0)) next
+        key <- paste(dv, collapse = ",")
+        if (is.null(mon[[key]])) mon[[key]] <- list(expo = dv, coef = 0)
+      }
+      key <- paste(e2, collapse = ","); mon[[key]]$coef <- mon[[key]]$coef + cf
+    }
+    ord <- order(vapply(mon, function(z) sum(z$expo), 0), names(mon)); mon <- mon[ord]
+    mt <- lapply(mon, function(z) list(expo = z$expo, label = etiq(z$expo), special = NULL, fn = NULL))
+    g <- rep(c0, nrow(G)); cfv <- vapply(mon, function(z) z$coef, 0)
+    if (length(mon)) g <- g + as.vector(matrice_termes(mt, Xc, FALSE) %*% cfv)
+    fit <- ols(matrice_termes(mt, Xr, TRUE), g)
+    if (any(!is.finite(fit$coef)) || sqrt(fit$rss / length(g)) > 1e-6 * (1 + sd(g))) return(NULL)
+    cr <- fit$coef; lab <- vapply(mt, function(z) z$label, "")
+    if (length(icv)) { cr <- c(cr, coef[off + icv]); lab <- c(lab, vapply(termes[icv], function(t) t$label, "")) }
+    garde <- c(TRUE, abs(cr[-1]) > 1e-10 * max(abs(cr), 1e-300))
+    nivtxt <- paste(vapply(seq_along(catj), function(q) {
+      f <- ctx$fac[[catj[q]]]
+      sprintf("%s = %s", ctx$noms[catj[q]], unlist(f$niveaux)[if (cc[q] < 0) 1 else 2])
+    }, ""), collapse = ", ")
+    out <- c(out, sprintf("  [%s]", nivtxt), paste0("    ", equation_texte(B$reponse, cr[garde], lab[garde[-1]], TRUE, 5)))
+  }
+  out
 }
 
 # ---------------------------------------------------------------------------
@@ -366,8 +468,8 @@ tableau_anova <- function(ctx, mod, y, groupes_ordre = NULL) {
   n <- mod$n; tss <- sum((mod$y - mean(mod$y))^2)
   off <- if (mod$intercept) 1L else 0L
   nt <- length(mod$termes)
-  sources <- character(0); ddl <- numeric(0); ss <- numeric(0)
-  add <- function(nom, d, s) { sources <<- c(sources, nom); ddl <<- c(ddl, d); ss <<- c(ss, s) }
+  sources <- character(0); ddl <- numeric(0); ss <- numeric(0); ss_seq <- numeric(0)
+  add <- function(nom, d, s, sq = NA_real_) { sources <<- c(sources, nom); ddl <<- c(ddl, d); ss <<- c(ss, s); ss_seq <<- c(ss_seq, if (is.na(sq)) s else sq) }
   # Mélange (modèle sans constante) : la somme des carrés du modèle est centrée,
   # donc ses degrés de liberté valent p - 1 (et non p).
   melange_sc <- !mod$intercept && identical(ctx$famille, "melange")
@@ -379,15 +481,38 @@ tableau_anova <- function(ctx, mod, y, groupes_ordre = NULL) {
       ix <- which(grp == g)
       if (identical(g, "Courbure")) next
       ssg <- rss_sans(mod$M, mod$y, off + ix) - mod$rss
-      dg <- length(ix)
-      if (melange_sc && identical(g, "Mélange linéaire")) {
-        # somme des carrés séquentielle du mélange linéaire, centrée : (k - 1) ddl
-        ixq <- setdiff(seq_len(nt), ix)
-        ssg <- tss - rss_sans(mod$M, mod$y, off + ixq)
-        dg <- length(ix) - 1
+      dg <- length(ix); sqg <- NA_real_
+      if (melange_sc) {
+        # Mélange (comme Minitab) : somme des carrés séquentielle (ordre d'entrée des groupes) et somme des carrés
+        # ajustée ; pour le bloc linéaire, l'ajustée compare le modèle complet au modèle « constante + termes d'ordre
+        # supérieur » ; (k - 1) ddl pour le bloc linéaire.
+        prev <- if (min(ix) == 1L) tss else rss_sans(mod$M, mod$y, off + (min(ix):nt))
+        nxt <- if (max(ix) == nt) mod$rss else rss_sans(mod$M, mod$y, off + ((max(ix) + 1L):nt))
+        sqg <- prev - nxt
+        if (identical(g, "Mélange linéaire")) {
+          ixq <- setdiff(seq_len(nt), ix)
+          # colonnes des termes d'ordre supérieur recalculées sur les proportions réelles (comme Minitab)
+          Xr <- mod$M[, off + ix, drop = FALSE]
+          if (isTRUE(ctx$pseudo)) Xr <- sweep(Xr * (1 - ctx$sL), 2, ctx$L, "+")
+          Qr <- vapply(ixq, function(i) {
+            t <- mod$termes[[i]]
+            if (!is.null(t$fn)) t$fn(Xr) else apply(Xr, 1, function(r) prod(r^t$expo))
+          }, numeric(nrow(Xr)))
+          Mq <- cbind(1, matrix(Qr, nrow = nrow(Xr)))
+          ssg <- ols(Mq, mod$y)$rss - mod$rss
+          dg <- length(ix) - 1
+        }
       }
-      add(g, dg, ssg)
-      for (i in ix) add(paste0("   ", mod$termes[[i]]$label), 1, rss_sans(mod$M, mod$y, off + i) - mod$rss)
+      add(g, dg, ssg, sqg)
+      if (melange_sc && identical(g, "Mélange linéaire")) next   # pas de ligne par composant (Minitab n'en donne pas)
+      for (i in ix) {
+        sqi <- NA_real_
+        if (melange_sc) {
+          prev <- rss_sans(mod$M, mod$y, off + (i:nt)); nxt <- if (i == nt) mod$rss else rss_sans(mod$M, mod$y, off + ((i + 1L):nt))
+          sqi <- prev - nxt
+        }
+        add(paste0("   ", mod$termes[[i]]$label), 1, rss_sans(mod$M, mod$y, off + i) - mod$rss, sqi)
+      }
     }
     if ("Courbure" %in% grp) { i <- which(grp == "Courbure"); add("Courbure", 1, rss_sans(mod$M, mod$y, off + i) - mod$rss) }
   }
@@ -417,6 +542,7 @@ tableau_anova <- function(ctx, mod, y, groupes_ordre = NULL) {
     i_lof <- match("   Manque d'ajustement", sources); i_pe <- match("   Erreur pure", sources)
     if (!is.na(i_lof)) { F[i_lof] <- ms[i_lof] / ms[i_pe]; p[i_lof] <- stats::pf(F[i_lof], ddl[i_lof], ddl[i_pe], lower.tail = FALSE) }
   }
+  if (melange_sc) return(list(Source = sources, ddl = ddl, Somme_carrés_séq = ss_seq, Somme_carrés = ss, Carré_moyen = ms, F = F, p_value = p))
   list(Source = sources, ddl = ddl, Somme_carrés = ss, Carré_moyen = ms, F = F, p_value = p)
 }
 
@@ -470,6 +596,7 @@ analyser_modele <- function(ctx, par) {
                cubique_special = "cubique spécial de Scheffé", cubique = "cubique complet de Scheffé")
   lignes <- c(lignes, sprintf("Modèle demandé : %s%s.", mdl_txt[[modele]], if (reduire) sprintf(" — réduit pas à pas (retrait des termes dont la p-value dépasse %s)", fr(alpha_out, 3)) else ""))
   if (ctx$famille == "melange") lignes <- c(lignes, if (ctx$pseudo) "Proportions codées en pseudo-composants (bornes inférieures retranchées) ; modèle de Scheffé sans constante." else "Proportions réelles ; modèle de Scheffé sans constante.")
+  if (length(ctx$covs)) lignes <- c(lignes, sprintf("Covariable%s : %s — variable%s numérique%s prise%s en compte comme terme%s du modèle (sans effet à deux niveaux ; coefficient dans l'unité de la covariable).", if (length(ctx$covs) > 1) "s" else "", paste(ctx$covs, collapse = ", "), if (length(ctx$covs) > 1) "s" else "", if (length(ctx$covs) > 1) "s" else "", if (length(ctx$covs) > 1) "s" else "", if (length(ctx$covs) > 1) "s" else ""))
   if (!is.null(ctx$blocs)) lignes <- c(lignes, sprintf("Blocs : %d — les blocs sont une source de variation prise en compte dans le modèle (ce ne sont pas des facteurs) ; les interactions éventuellement confondues avec les blocs ne sont pas estimables.", length(unique(ctx$blocs))))
   if (length(mod$perdus)) avert <- c(avert, sprintf("Termes non estimables (confondus avec d'autres termes du modèle) : %s.", paste(vapply(mod$perdus, function(t) t$label, ""), collapse = ", ")))
   if (ctx$famille == "factoriel" && !is.null(ctx$meta$resolution) && !(ctx$meta$resolution %in% c("complet"))) avert <- c(avert, "Plan fractionnaire : les effets estimés sont confondus avec leurs alias (voir la structure des alias du plan).")
@@ -532,6 +659,10 @@ analyser_modele <- function(ctx, par) {
   }
   er <- equation_reelle(ctx, B)
   if (!is.null(er)) { lignes <- c(lignes, if (length(ib)) "Équation de régression en unités réelles (moyenne des blocs) :" else "Équation de régression en unités réelles :", paste0("  ", equation_texte(reponse, er, labels[keep], mod$intercept, 5))) }
+  if (is.null(er)) {
+    en <- tryCatch(equations_niveaux(ctx, B), error = function(e) NULL)
+    if (!is.null(en)) lignes <- c(lignes, if (length(ib)) "Équation de régression en unités réelles, par niveau des facteurs qualitatifs (moyenne des blocs) :" else "Équation de régression en unités réelles, par niveau des facteurs qualitatifs :", en)
+  }
   if (ctx$famille != "melange") lignes <- c(lignes, "(unités codées : −1 au niveau bas, +1 au niveau haut, 0 au centre du domaine)")
 
   # -- observations inhabituelles
