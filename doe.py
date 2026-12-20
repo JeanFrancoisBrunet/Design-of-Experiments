@@ -4041,7 +4041,8 @@ Risque α et réduction du modèle :
   (la case « Réduire le modèle » est présente dans les analyses de criblage, factoriel, surface et mélange).
 
 Covariables :
-  Une covariable est une variable numérique mesurée à chaque essai, que l'on ne règle pas mais qui peut influencer la réponse.
+  Une covariable est une variable numérique mesurée à chaque essai, que l'on ne règle pas mais qui peut influencer la réponse ;
+  par exemple : la température ambiante, l'hygrométrie...
   Pour en utiliser une, coller ou importer la colonne avec les réponses, puis la sélectionner dans la liste « Covariable(s) »
   de l'onglet « 2. Analyse » (sélection multiple). Elle entre dans le modèle comme un terme à part, sans interaction ni niveaux : son coefficient
   est exprimé dans l'unité de la covariable. Elle figure dans l'ANOVA (ligne « Covariables »), dans les coefficients et dans l'équation, mais pas
