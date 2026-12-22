@@ -8,7 +8,7 @@
 #   3. Plans de Taguchi (tableaux orthogonaux, rapport signal/bruit) : mêmes fonctions
 #   4. Plans de surface de réponse (composite centré, Box-Behnken)
 #   5. Plans de mélange (réseau simplexe, centroïde, sommets extrêmes)
-#   6. Monte-Carlo pour visualiser la propagation de la variabilité des facteurs vers la réponse
+#   Monte-Carlo pour visualiser la propagation de la variabilité des facteurs vers la réponse
 #
 #  Dépendances : Python 3 + Tkinter (python3-tk) ; R + jsonlite (r-base, r-cran-jsonlite)
 #                reportlab (rapport PDF)  sudo apt install -y python3-reportlab
@@ -4196,8 +4196,8 @@ Chaque famille de plans suit les mêmes étapes, dans les sous-onglets :
      faut les conserver ou les effacer. Si le fichier correspond au plan affiché, seules les réponses sont ajoutées. 
      Sans plan affiché, le plan est reconstruit à partir du fichier (sans alias ni générateurs d'origine). 
      Les en-têtes d'autres logiciels sont reconnus (OrdreStd, OrdEssai, Blocs, PtCentr : 1 = point du plan, 0 = point central). 
-     Pour Taguchi, le plan est reconstruit depuis le fichier (facteurs et niveaux lus dans les colonnes). Pour un mélange, les composants sont reconnus dans
-     le fichier (colonnes dont la somme vaut 1 sur chaque ligne).
+     Pour Taguchi, le plan est reconstruit depuis le fichier (facteurs et niveaux lus dans les colonnes). Pour un mélange, les composants sont reconnus
+     dans le fichier (colonnes dont la somme vaut 1 sur chaque ligne).
   2. Analyse : choisir la réponse et le modèle ; le programme fournit l'ANOVA, les effets, les graphiques, les équations et le diagnostic des résidus.
      Sans degré de liberté pour l'erreur, les effets sont évalués par la méthode de Lenth et les intervalles ne sont pas calculables.
   3. Graphiques du modèle (factoriel, surface, mélange) : lignes de niveau, surface 3D ou diagramme ternaire.
@@ -4306,7 +4306,8 @@ Plan Aléatoire :
 
 Plans à 3 niveaux et plans mixtes (onglet Factoriel) :
   Le type « Plan complet à 2 et 3 niveaux » teste tous les assemblages de niveaux. La colonne « 3 niv. » du tableau des facteurs indique, pour chaque
-  facteur, s'il est étudié à 3 niveaux (niveau bas, milieu calculé automatiquement, niveau haut) ou à 2 niveaux (bas et haut). Cocher une case bascule automatiquement le type sur ce plan ; tout décocher revient au plan complet. Les cases sont inactives pour un plan fractionnaire.
+  facteur, s'il est étudié à 3 niveaux (niveau bas, milieu calculé automatiquement, niveau haut) ou à 2 niveaux (bas et haut). Cocher une case bascule 
+  automatiquement le type sur ce plan ; tout décocher revient au plan complet. Les cases sont inactives pour un plan fractionnaire.
 
   Tous les facteurs cochés : plan 3^k (27 essais pour 3 facteurs) ; une partie seulement : plan mixte, par exemple 2 × 3 × 3 (18 essais).
   - Seuls les facteurs quantitatifs peuvent avoir 3 niveaux ; un facteur qualitatif reste à 2 niveaux. Limites : 6 facteurs et 729 essais de base.
@@ -4396,7 +4397,7 @@ Graine : la graine est un nombre entier qui initialise le tirage au hasard de l'
 
 
 Simulation Monte-Carlo :
-  Cet onglet mesure comment la variabilité des facteurs (réglages imparfaits, dérives, tolérances) se transmet à la réponse. Il reprend le modèle
+  La simulation permet de mesurer comment la variabilité des facteurs (réglages, dérives, tolérances) se transmet à la réponse. Il reprend le modèle
   de l'onglet Analyse du plan choisi (même modèle, même réduction, mêmes covariables) et l'évalue directement : le plan doit donc avoir des réponses
   renseignées.
   Pour chaque facteur, choisir une loi (normale, uniforme, triangulaire, normale tronquée au domaine expérimenté, ou fixe) et saisir sa moyenne et son
@@ -4551,7 +4552,7 @@ class Application:
             self.familles[cle] = fam
             self.cadres[cle] = cadre
         cadre_mc = ttk.Frame(self.nb)
-        self.nb.add(cadre_mc, text="6. Monte-Carlo")
+        self.nb.add(cadre_mc, text="Monte-Carlo")
         self.cadre_mc = cadre_mc
         self.page_mc = PageMonteCarlo(self, cadre_mc)
         self.nb.bind("<<NotebookTabChanged>>", lambda e: self.page_mc.rafraichir() if self.nb.select() == str(self.cadre_mc) else None)
