@@ -8,6 +8,7 @@
 #   3. Plans de Taguchi (tableaux orthogonaux, rapport signal/bruit) : mêmes fonctions
 #   4. Plans de surface de réponse (composite centré, Box-Behnken)
 #   5. Plans de mélange (réseau simplexe, centroïde, sommets extrêmes)
+#   6. Monte-Carlo pour visualiser la propagation de la variabilité des facteurs vers la réponse
 #
 #  Dépendances : Python 3 + Tkinter (python3-tk) ; R + jsonlite (r-base, r-cran-jsonlite)
 #                reportlab (rapport PDF)  sudo apt install -y python3-reportlab
@@ -15,7 +16,7 @@
 #                openpyxl (facultatif, lecture des fichiers .xlsx)  sudo apt install -y python3-openpyxl
 #  Windows     : Python 3.11+ (avec Tcl/Tk), R >= 4.2 (ou dossier R-portable à côté du programme) avec jsonlite ; pip install pillow reportlab openpyxl (openpyxl : facultatif, lecture des fichiers .xlsx)
 #  Lancement   : python3 doe.py   (Windows : py doe.py)
-#  Auteur  : Jean-François BRUNET – JFBConseils – Novembre 2026
+#  Auteur  : Jean-François BRUNET – JFBConseils – Novembre & Décembre 2026
 #  Version : 0.10
 #  Rev.    : Décembre 2026 (validation)
 # =============================================================================
@@ -46,7 +47,7 @@ ONGLET_DEFAUT = "factoriel"          # famille affichée à l'ouverture
 DUREE_ACCUEIL = 4.0                  # durée minimale d'affichage de l'écran d'accueil (secondes)
 ICONE = DOSSIER / "icons" / "DOE.png"
 SCRIPT_R = DOSSIER / "cli_doe.R"
-FICHIERS_R = ("cli_doe.R", "plans_doe.R", "moteur_doe.R", "graphiques_doe.R", "taguchi_doe.R")
+FICHIERS_R = ("cli_doe.R", "plans_doe.R", "moteur_doe.R", "graphiques_doe.R", "taguchi_doe.R", "montecarlo_doe.R")
 TITRE = "DOE — Plans d'expériences"
 EXT_PROJET = ".proj"
 EXT_PROJET_ANCIEN = ".doeproj"       # anciens projets : toujours ouverts
@@ -136,6 +137,7 @@ def fmt_nombre(v, chiffres=5):
 LIBELLES = {"p_value": "p-value", "Contribution_pct": "Contribution (%)", "Contribution_pure_pct": "Contribution pure (%)",
             "IC_inf": "IC inf.", "IC_sup": "IC sup.", "Valeur_codée": "Valeur codée", "Valeur_réelle": "Valeur réelle",
             "RSB": "RSB (dB)", "t_Lenth": "t de Lenth", "Somme_carrés_séq": "SomCar séquentielle", "Somme_carrés": "Somme des carrés", "Carré_moyen": "Carré moyen",
+            "Part_de_la_variance_pct": "Part de la variance (%)", "Tirages_hors_domaine_pct": "Tirages hors domaine (%)",
             "Erreur_type": "Erreur type", "Ecart_type": "Écart-type", "Écart_type": "Écart-type"}
 
 
@@ -2512,7 +2514,7 @@ class Famille:
             fr = self.opt["type"].get() == "Plan fractionnaire"
             self._etat_fraction(fr)
             for ck in getattr(self, "cks_n3", []):
-                etat(ck, self.opt["type"].get() == TYPE_3N)
+                etat(ck, self.opt["type"].get() != "Plan fractionnaire")
         elif self.cle == "surface":
             ccc = code_de(self.opt["type"].get(), TYPES_SURFACE) == "ccc"
             etat(self.cb_alpha, ccc)
@@ -2639,12 +2641,23 @@ class Famille:
                     maj()
                     ttk.Label(inner, textvariable=mid, width=12, anchor="w", foreground="#555555").grid(row=i + 1, column=4, padx=3, pady=1, sticky="w")
                 if self.cle == "factoriel":
-                    ck = ttk.Checkbutton(inner, variable=v["n3"])
+                    ck = ttk.Checkbutton(inner, variable=v["n3"], command=self._cocher_3_niveaux)
                     ck.grid(row=i + 1, column=4, padx=3, pady=1)
                     self.cks_n3.append(ck)
         if self.cle == "factoriel":
             for ck in self.cks_n3:
-                ck.configure(state="normal" if self.opt["type"].get() == TYPE_3N else "disabled")
+                ck.configure(state="disabled" if self.opt["type"].get() == "Plan fractionnaire" else "normal")
+
+    def _cocher_3_niveaux(self):
+        """Cocher « 3 niveaux » bascule le type sur le plan à 2 et 3 niveaux ; tout décocher revient au plan complet."""
+        if self.cle != "factoriel":
+            return
+        une = any(v["n3"].get() for v in self.lignes_fact)
+        if une and self.opt["type"].get() != TYPE_3N:
+            self.opt["type"].set(TYPE_3N)
+        elif not une and self.opt["type"].get() == TYPE_3N:
+            self.opt["type"].set("Plan complet")
+        self._etat_options()
 
     def _collecter(self):
         """Définition des facteurs saisis -> liste de dict pour R ; contrôles de saisie."""
@@ -3810,6 +3823,9 @@ class Famille:
         self._maj_optim()
         for z in self.zones.values():
             z.reinitialiser()
+        pmc = getattr(self.app, "page_mc", None)
+        if pmc is not None:
+            pmc.rafraichir()
 
     # ------------------------------------------------------------------ projet
     def etat_pour_projet(self):
@@ -3841,6 +3857,325 @@ class Famille:
         self.dernier_optimum = None
         self.afficher_plan()
         self.maj_formulaires()
+
+
+# =============================================================================
+#  Onglet Monte-Carlo : propagation de la variabilité des facteurs vers la réponse
+# =============================================================================
+LOIS_MC = [("Normale", "normale"), ("Uniforme", "uniforme"), ("Triangulaire", "triangulaire"), ("Normale tronquée au domaine", "tronquee"), ("Fixe", "fixe")]
+OBJECTIFS_ROBUSTE = [("Maximiser le Cpk (limites de spécification)", "cpk"), ("Minimiser la perte quadratique (écart à la cible)", "perte"),
+                     ("Minimiser l'écart-type de la réponse", "ecart")]
+
+
+class PageMonteCarlo:
+    def __init__(self, app, parent):
+        tk, ttk = app.tk, app.ttk
+        self.app = app
+        self.dernier_optimum = None
+        self.cles = list(FAMILLES)
+        self.titres = {FAMILLES[c]["titre"]: c for c in self.cles}
+        self.lignes, self.memo = {}, {}
+        self.cle_cour = ONGLET_DEFAUT if ONGLET_DEFAUT in self.cles else self.cles[0]
+        self.v_src = tk.StringVar(value=FAMILLES[self.cle_cour]["titre"])
+        self.v_rep = tk.StringVar()
+        self.v_txt = tk.StringVar()
+        self.v_lsl, self.v_usl, self.v_cible = tk.StringVar(), tk.StringVar(), tk.StringVar()
+        self.v_cpk = tk.StringVar(value="1,33")
+        self.v_n, self.v_graine = tk.StringVar(value="10000"), tk.StringVar(value="12345")
+        self.v_bruit = tk.BooleanVar(value=True)
+        self.v_obj = tk.StringVar(value=OBJECTIFS_ROBUSTE[0][0])
+        pan = ttk.PanedWindow(parent, orient="vertical")
+        pan.pack(fill="both", expand=True, padx=2, pady=2)
+        haut = CadreDefilant(pan)
+        pan.add(haut.frame, weight=2)
+        corps = haut.interieur
+        cad = ttk.LabelFrame(corps, text="Modèle utilisé (c.f. l'onglet Analyse du plan choisi)")
+        cad.pack(fill="x", padx=6, pady=(6, 3))
+        ttk.Label(cad, text="Plan").grid(row=0, column=0, padx=6, pady=4, sticky="e")
+        cb = ttk.Combobox(cad, textvariable=self.v_src, state="readonly", width=16, values=list(self.titres))
+        cb.grid(row=0, column=1, sticky="w")
+        cb.bind("<<ComboboxSelected>>", lambda e: self.rafraichir())
+        ttk.Label(cad, text="Réponse").grid(row=0, column=2, padx=(14, 4), sticky="e")
+        self.cb_rep = ttk.Combobox(cad, textvariable=self.v_rep, state="readonly", width=18)
+        self.cb_rep.grid(row=0, column=3, sticky="w")
+        self.cb_rep.bind("<<ComboboxSelected>>", lambda e: self.rafraichir())
+        ttk.Label(cad, textvariable=self.v_txt, foreground="#555555", wraplength=1000, justify="left").grid(row=1, column=0, columnspan=6, sticky="w", padx=6, pady=(0, 4))
+        self.cad_fact = ttk.LabelFrame(corps, text="Variabilité des facteurs (valeurs réelles : moyenne et écart-type de chaque loi)")
+        self.cad_fact.pack(fill="x", padx=6, pady=3)
+        self.frm_fact = ttk.Frame(self.cad_fact)
+        self.frm_fact.pack(fill="x", padx=6, pady=4)
+        self.v_note = tk.StringVar()
+        ttk.Label(self.cad_fact, foreground="#666666", wraplength=1000, justify="left", textvariable=self.v_note).pack(anchor="w", padx=6, pady=(0, 4))
+        cad2 = ttk.LabelFrame(corps, text="Spécifications et options")
+        cad2.pack(fill="x", padx=6, pady=3)
+        for c, (t, v, w) in enumerate((("Limite inférieure", self.v_lsl, 9), ("Limite supérieure", self.v_usl, 9), ("Cible", self.v_cible, 9), ("Cpk visé (tolérance)", self.v_cpk, 7))):
+            ttk.Label(cad2, text=t).grid(row=0, column=2 * c, padx=(10, 4), pady=4, sticky="e")
+            ttk.Entry(cad2, textvariable=v, width=w).grid(row=0, column=2 * c + 1, sticky="w")
+        ttk.Label(cad2, text="Nombre de tirages").grid(row=1, column=0, padx=(10, 4), pady=4, sticky="e")
+        ttk.Entry(cad2, textvariable=self.v_n, width=9).grid(row=1, column=1, sticky="w")
+        ttk.Label(cad2, text="Graine").grid(row=1, column=2, padx=(10, 4), sticky="e")
+        ttk.Entry(cad2, textvariable=self.v_graine, width=9).grid(row=1, column=3, sticky="w")
+        ttk.Checkbutton(cad2, text="Ajouter le bruit résiduel du modèle (écart-type résiduel S)", variable=self.v_bruit).grid(row=1, column=4, columnspan=4, sticky="w", padx=10)
+        ttk.Label(cad2, text="Objectif de l'optimisation robuste").grid(row=2, column=0, columnspan=2, padx=(10, 4), pady=4, sticky="e")
+        ttk.Combobox(cad2, textvariable=self.v_obj, state="readonly", width=48, values=[l for l, _ in OBJECTIFS_ROBUSTE]).grid(row=2, column=2, columnspan=5, sticky="w")
+        barre = ttk.Frame(corps)
+        barre.pack(fill="x", padx=6, pady=(3, 6))
+        ttk.Button(barre, text="Simuler", command=lambda: self.lancer("montecarlo")).pack(side="left")
+        self.btn_rob = ttk.Button(barre, text="Optimisation robuste", command=lambda: self.lancer("robuste"))
+        self.btn_rob.pack(side="left", padx=6)
+        self.btn_tol = ttk.Button(barre, text="Tolérance inverse", command=lambda: self.lancer("tolerance"))
+        self.btn_tol.pack(side="left")
+        self.btn_app = ttk.Button(barre, text="Reprendre le réglage robuste comme moyennes", command=self.appliquer_robuste)
+        self.btn_app.pack(side="left", padx=14)
+        self.zone = ZoneResultat(pan, app, app.familles[self.cle_cour], "montecarlo")
+        pan.add(self.zone.frame, weight=3)
+        app.zones.append(self.zone)
+        self.rafraichir()
+
+    # ------------------------------------------------------------------ formulaire
+    def _fam(self):
+        return self.app.familles[self.titres.get(self.v_src.get(), self.cle_cour)]
+
+    def _memoriser(self):
+        for nom, l in self.lignes.items():
+            self.memo[(self.cle_cour, nom)] = {k: v.get() for k, v in l["v"].items()}
+
+    def rafraichir(self):
+        tk, ttk = self.app.tk, self.app.ttk
+        self._memoriser()
+        fam = self._fam()
+        self.cle_cour = fam.cle
+        for w in self.frm_fact.winfo_children():
+            w.destroy()
+        self.lignes = {}
+        taguchi = fam.cle == "taguchi"
+        self.cad_fact.configure(text="Proportion de chaque niveau des facteurs" if taguchi else "Variabilité des facteurs (valeurs réelles : moyenne et écart-type de chaque loi)")
+        self.v_note.set("Saisir la proportion d'utilisation de chaque niveau, en % (le total est ramené à 100 %). Tous les niveaux à parts égales par défaut." if taguchi else
+                        "La case « Ajustable » désigne les facteurs dont la moyenne peut être modifiée par l'optimisation robuste. Pour un facteur qualitatif, saisir la proportion "
+                        "du premier niveau (en %). Pour un mélange, les composants tirés sont ramenés à une somme égale à 1.")
+        p = fam.plan
+        if p is None:
+            self.cb_rep.configure(values=[])
+            self.v_rep.set("")
+            self.v_txt.set("Aucun plan dans l'onglet « %s » : générer un plan et saisir ses réponses." % FAMILLES[fam.cle]["titre"])
+            for b in (self.btn_rob, self.btn_tol, self.btn_app):
+                b.configure(state="disabled" if fam.cle == "taguchi" else "normal")
+            return
+        taguchi = fam.cle == "taguchi"
+        for b in (self.btn_rob, self.btn_tol, self.btn_app):
+            b.configure(state="disabled" if taguchi else "normal")
+        if taguchi:
+            self._rafraichir_taguchi(fam)
+            return
+        reps = list(p.reponses)
+        self.cb_rep.configure(values=reps)
+        self.cb_rep.configure(state="readonly")
+        if self.v_rep.get() not in reps:
+            self.v_rep.set(fam.v_rep.get() if fam.v_rep.get() in reps else (reps[0] if reps else ""))
+        rep = self.v_rep.get()
+        covs = [c for c in fam._covariables() if c != rep]
+        modele = fam.v_modele.get()
+        self.v_txt.set("Modèle : %s%s%s. Les réglages (modèle, réduction, covariables) se modifient dans l'onglet Analyse du plan." %
+                       (modele or "—", " ; modèle réduit" if fam.v_reduire.get() else "", (" ; covariable(s) : " + ", ".join(covs)) if covs else ""))
+        for j, t in enumerate(["Facteur", "Loi", "Moyenne", "Écart-type", "Ajustable", ""]):
+            ttk.Label(self.frm_fact, text=t, font=("TkDefaultFont", 9, "bold")).grid(row=0, column=j, padx=4, sticky="w")
+        ligne = 1
+        for f in p.facteurs:
+            nom = f["nom"]
+            cat = f.get("type") == "cat"
+            if "bas" in f and "haut" in f and not cat:
+                if fam.cle == "melange":
+                    col = [x for x in p.cols[nom] if x is not None]
+                    m0 = sum(col) / len(col) if col else (f["bas"] + f["haut"]) / 2
+                else:
+                    m0 = (f["bas"] + f["haut"]) / 2
+                defaut = {"loi": LOIS_MC[0][0], "m": fmt_nombre(m0, 6), "s": fmt_nombre((f["haut"] - f["bas"]) / 12, 4), "aj": True}
+                info = "domaine : %s à %s" % (fmt_nombre(f["bas"], 6), fmt_nombre(f["haut"], 6))
+            elif cat:
+                defaut = {"loi": "Qualitatif", "m": "50", "s": "", "aj": True}
+                info = "%% de « %s » (le reste : « %s »)" % (f["niveaux"][0], f["niveaux"][1])
+            else:
+                continue
+            self._ligne(ligne, nom, defaut, info, cat, True)
+            ligne += 1
+        for c in covs:
+            col = [x for x in p.cols[c] if x is not None]
+            if not col:
+                continue
+            m = sum(col) / len(col)
+            s = (sum((x - m) ** 2 for x in col) / (len(col) - 1)) ** 0.5 if len(col) > 1 else 0.0
+            self._ligne(ligne, c, {"loi": LOIS_MC[0][0], "m": fmt_nombre(m, 6), "s": fmt_nombre(s, 4), "aj": False}, "covariable", False, False)
+            ligne += 1
+
+    def _ligne(self, r, nom, defaut, info, cat, ajustable):
+        tk, ttk = self.app.tk, self.app.ttk
+        mem = self.memo.get((self.cle_cour, nom)) or {}
+        v = {"loi": tk.StringVar(value=mem.get("loi", defaut["loi"])), "m": tk.StringVar(value=mem.get("m", defaut["m"])),
+             "s": tk.StringVar(value=mem.get("s", defaut["s"])), "aj": tk.BooleanVar(value=mem.get("aj", defaut["aj"]))}
+        self.lignes[nom] = {"v": v, "cat": cat, "cov": not ajustable}
+        ttk.Label(self.frm_fact, text=nom).grid(row=r, column=0, padx=4, pady=1, sticky="w")
+        if cat:
+            ttk.Label(self.frm_fact, text="Qualitatif").grid(row=r, column=1, padx=4, sticky="w")
+        else:
+            ttk.Combobox(self.frm_fact, textvariable=v["loi"], state="readonly", width=26, values=[l for l, _ in LOIS_MC]).grid(row=r, column=1, padx=4, pady=1, sticky="w")
+        ttk.Entry(self.frm_fact, textvariable=v["m"], width=12).grid(row=r, column=2, padx=4)
+        e = ttk.Entry(self.frm_fact, textvariable=v["s"], width=12, state="disabled" if cat else "normal")
+        e.grid(row=r, column=3, padx=4)
+        if ajustable:
+            ttk.Checkbutton(self.frm_fact, variable=v["aj"]).grid(row=r, column=4, padx=4)
+        ttk.Label(self.frm_fact, text=info, foreground="#666666").grid(row=r, column=5, padx=4, sticky="w")
+
+    def _rafraichir_taguchi(self, fam):
+        ttk = self.app.ttk
+        p = fam.plan
+        reps = [fam.lb_rep.get(i) for i in fam.lb_rep.curselection()]
+        self.cb_rep.configure(values=[], state="disabled")
+        self.v_rep.set("")
+        self.v_txt.set("Plan de Taguchi : réponses utilisées : %s ; rapport signal/bruit : %s (réglages de l'onglet Analyse du plan). La simulation tire les niveaux de chaque facteur "
+                       "et calcule le RSB et la moyenne avec le modèle additif de l'analyse. L'optimisation robuste et la tolérance inverse ne s'appliquent pas à ce type de plan."
+                       % (", ".join(reps) if reps else "aucune sélectionnée", fam.v_rsb.get()))
+        for j, t in enumerate(["Facteur", "Proportion de chaque niveau (en %)"]):
+            ttk.Label(self.frm_fact, text=t, font=("TkDefaultFont", 9, "bold")).grid(row=0, column=j, padx=4, sticky="w")
+        for i, f in enumerate(p.facteurs):
+            nom, niv = f["nom"], [str(x) for x in f["niveaux"]]
+            mem = self.memo.get((self.cle_cour, nom)) or {}
+            v = {"p%d" % q: self.app.tk.StringVar(value=mem.get("p%d" % q, fmt_nombre(100 / len(niv), 4))) for q in range(len(niv))}
+            self.lignes[nom] = {"v": v, "taguchi": True, "niv": niv}
+            ttk.Label(self.frm_fact, text=nom).grid(row=i + 1, column=0, padx=4, pady=1, sticky="w")
+            cad = ttk.Frame(self.frm_fact)
+            cad.grid(row=i + 1, column=1, sticky="w")
+            for q, nv in enumerate(niv):
+                ttk.Label(cad, text=nv).pack(side="left", padx=(4, 2))
+                ttk.Entry(cad, textvariable=v["p%d" % q], width=7).pack(side="left", padx=(0, 6))
+
+    # ------------------------------------------------------------------ calculs
+    def _nombre(self, var, nom, obligatoire=False):
+        v = lire_nombre(var.get(), nom)
+        if v is None and obligatoire:
+            raise ErreurDOE("Saisir %s." % nom)
+        return v
+
+    def _params(self, commande):
+        fam = self._fam()
+        if fam.plan is None:
+            raise ErreurDOE("Générer d'abord un plan dans l'onglet « %s »." % FAMILLES[fam.cle]["titre"])
+        if fam.cle == "taguchi":
+            return self._params_taguchi(fam, commande)
+        rep = self.v_rep.get()
+        if rep not in fam.plan.reponses:
+            raise ErreurDOE("Choisir une réponse.")
+        if fam.plan.nb_renseignes(rep) < 3:
+            raise ErreurDOE("La réponse « %s » doit être renseignée pour au moins 3 essais." % rep)
+        p = fam._params_modele_sans_reponse()
+        p["reponse"] = rep
+        covs = [c for c in p.get("covariables", []) if c != rep]
+        if covs:
+            p["covariables"] = covs
+        else:
+            p.pop("covariables", None)
+        facteurs, cov_lois = [], []
+        for nom, l in self.lignes.items():
+            v = l["v"]
+            if l["cat"]:
+                pc = self._nombre(v["m"], "la proportion du premier niveau de « %s »" % nom, True)
+                if not 0 <= pc <= 100:
+                    raise ErreurDOE("« %s » : la proportion du premier niveau doit être comprise entre 0 et 100 %%." % nom)
+                facteurs.append({"nom": nom, "p1": pc / 100, "ajustable": bool(v["aj"].get())})
+                continue
+            loi = code_de(v["loi"].get(), LOIS_MC)
+            ecart = self._nombre(v["s"], "l'écart-type de « %s »" % nom, loi != "fixe")
+            d = {"nom": nom, "loi": loi, "moyenne": self._nombre(v["m"], "la moyenne de « %s »" % nom, True), "ecart": 0.0 if ecart is None else ecart}
+            if d["ecart"] is not None and d["ecart"] < 0:
+                raise ErreurDOE("« %s » : l'écart-type doit être positif ou nul." % nom)
+            if l["cov"]:
+                cov_lois.append(d)
+            else:
+                d["ajustable"] = bool(v["aj"].get())
+                facteurs.append(d)
+        p["facteurs"] = facteurs
+        if cov_lois:
+            p["covariables_lois"] = cov_lois
+        self._options_communes(p)
+        if commande == "robuste":
+            p["objectif"] = code_de(self.v_obj.get(), OBJECTIFS_ROBUSTE)
+        if commande == "tolerance":
+            c = self._nombre(self.v_cpk, "le Cpk visé", True)
+            if c <= 0:
+                raise ErreurDOE("Le Cpk visé doit être strictement positif.")
+            p["cpk_cible"] = c
+        return p
+
+    def _params_taguchi(self, fam, commande):
+        if commande != "montecarlo":
+            raise ErreurDOE("L'optimisation robuste et la tolérance inverse ne s'appliquent pas aux plans de Taguchi.")
+        p = fam._params_taguchi()
+        facteurs = []
+        for nom, l in self.lignes.items():
+            props = []
+            for q in range(len(l["niv"])):
+                x = self._nombre(l["v"]["p%d" % q], "la proportion du niveau « %s » de « %s »" % (l["niv"][q], nom), True)
+                if x < 0:
+                    raise ErreurDOE("« %s » : les proportions doivent être positives." % nom)
+                props.append(x)
+            if sum(props) <= 0:
+                raise ErreurDOE("« %s » : au moins un niveau doit avoir une proportion non nulle." % nom)
+            facteurs.append({"nom": nom, "proportions": props})
+        p["facteurs"] = facteurs
+        self._options_communes(p)
+        return p
+
+    def _options_communes(self, p):
+        n = self._nombre(self.v_n, "le nombre de tirages", True)
+        if n != int(n) or not 100 <= n <= 200000:
+            raise ErreurDOE("Le nombre de tirages doit être un entier compris entre 100 et 200 000.")
+        p["n_tirages"] = int(n)
+        g = self._nombre(self.v_graine, "la graine")
+        if g is not None:
+            p["graine"] = int(g)
+        p["bruit"] = bool(self.v_bruit.get())
+        for cle, var, nom in (("lsl", self.v_lsl, "la limite inférieure"), ("usl", self.v_usl, "la limite supérieure"), ("cible", self.v_cible, "la cible")):
+            x = self._nombre(var, nom)
+            if x is not None:
+                p[cle] = x
+        if "lsl" in p and "usl" in p and p["lsl"] >= p["usl"]:
+            raise ErreurDOE("La limite inférieure doit être inférieure à la limite supérieure.")
+
+    def lancer(self, commande):
+        from tkinter import messagebox
+        try:
+            p = self._params(commande)
+        except ErreurDOE as e:
+            messagebox.showerror(TITRE, str(e))
+            return
+        self.zone.famille = self._fam()
+        self.app.lancer(self.zone, commande, p)
+
+    def appliquer_robuste(self):
+        from tkinter import messagebox
+        o = self.dernier_optimum
+        if not o:
+            messagebox.showinfo(TITRE, "Aucun réglage robuste disponible : lancer d'abord l'optimisation robuste.")
+            return
+        fam = self._fam()
+        if fam.plan is None:
+            return
+        niveaux = {f["nom"]: f.get("niveaux") for f in fam.plan.facteurs}
+        for nom, val in o.items():
+            l = self.lignes.get(nom)
+            if l is None or l.get("taguchi"):
+                continue
+            if l["cat"]:
+                nv = niveaux.get(nom) or []
+                l["v"]["m"].set("100" if nv and str(val) == str(nv[0]) else "0")
+            elif not isinstance(val, str):
+                l["v"]["m"].set(fmt_nombre(val, 8))
+        self.app.statut("Moyennes remplacées par le réglage robuste ; relancer la simulation pour le vérifier.")
+
+    def reinitialiser(self):
+        self.dernier_optimum = None
+        self.memo = {}
+        self.zone.reinitialiser()
+        self.rafraichir()
 
 
 # =============================================================================
@@ -3971,7 +4306,7 @@ Plan Aléatoire :
 
 Plans à 3 niveaux et plans mixtes (onglet Factoriel) :
   Le type « Plan complet à 2 et 3 niveaux » teste tous les assemblages de niveaux. La colonne « 3 niv. » du tableau des facteurs indique, pour chaque
-  facteur, s'il est étudié à 3 niveaux (niveau bas, milieu calculé automatiquement, niveau haut) ou à 2 niveaux (bas et haut). 
+  facteur, s'il est étudié à 3 niveaux (niveau bas, milieu calculé automatiquement, niveau haut) ou à 2 niveaux (bas et haut). Cocher une case bascule automatiquement le type sur ce plan ; tout décocher revient au plan complet. Les cases sont inactives pour un plan fractionnaire.
 
   Tous les facteurs cochés : plan 3^k (27 essais pour 3 facteurs) ; une partie seulement : plan mixte, par exemple 2 × 3 × 3 (18 essais).
   - Seuls les facteurs quantitatifs peuvent avoir 3 niveaux ; un facteur qualitatif reste à 2 niveaux. Limites : 6 facteurs et 729 essais de base.
@@ -4059,6 +4394,34 @@ Graine : la graine est un nombre entier qui initialise le tirage au hasard de l'
   Sans graine (champ vide), un ordre différent est tiré à chaque génération. La valeur choisie n'a aucune importance en elle-même :
   aucune graine n'est meilleure qu'une autre ; il suffit de la noter pour pouvoir refaire le même plan.
 
+
+Simulation Monte-Carlo :
+  Cet onglet mesure comment la variabilité des facteurs (réglages imparfaits, dérives, tolérances) se transmet à la réponse. Il reprend le modèle
+  de l'onglet Analyse du plan choisi (même modèle, même réduction, mêmes covariables) et l'évalue directement : le plan doit donc avoir des réponses
+  renseignées.
+  Pour chaque facteur, choisir une loi (normale, uniforme, triangulaire, normale tronquée au domaine expérimenté, ou fixe) et saisir sa moyenne et son
+  écart-type en valeurs réelles ; pour une loi uniforme ou triangulaire, l'écart-type fixe la largeur de la loi. Un facteur qualitatif se règle par
+  la proportion de son premier niveau ; les composants d'un mélange sont tirés puis ramenés à une somme égale à 1.
+  La case « Ajouter le bruit résiduel du modèle » ajoute à chaque tirage un écart aléatoire d'écart-type S (l'écart-type résiduel de l'analyse) :
+  sans elle, seule la variabilité des facteurs est simulée et la dispersion de la réponse est sous-estimée. La graine rend la simulation reproductible.
+  - Simuler : statistiques de la réponse (moyenne, écart-type, percentiles), histogramme, et, si des limites de spécification sont saisies,
+    pourcentage et ppm hors spécification, Cp et Cpk. Le Cpk est calculé avec la moyenne et l'écart-type de la réponse simulée.
+    Le tableau « Contribution à la variance » donne la part de la variance de la réponse due à chaque facteur seul, aux interactions et au bruit :
+    il indique les facteurs à maîtriser en priorité. Le tableau « Facteurs hors du domaine » signale la part des tirages qui sortent de la zone
+    expérimentée : le modèle y extrapole et les résultats sont alors peu fiables.
+  - Optimisation robuste : cherche les moyennes des facteurs cochés « Ajustable » pour maximiser le Cpk, minimiser la perte quadratique
+    E[(Y − cible)²] ou minimiser l'écart-type de la réponse, les écarts-types saisis restant inchangés. Les moyennes sont limitées de façon que les
+    tirages restent dans le domaine expérimenté. Le résultat compare le réglage actuel et le réglage robuste sur les mêmes tirages ; le bouton
+    « Reprendre le réglage robuste comme moyennes » reporte ce réglage dans le tableau pour le simuler. Un essai de confirmation reste nécessaire.
+  - Tolérance inverse : pour un Cpk visé, donne les écarts-types maximaux admissibles, d'une part si tous les écarts-types varient dans la même
+    proportion, d'autre part facteur par facteur (les autres restant à leur valeur saisie). Si le Cpk visé n'est pas atteignable même avec des
+    facteurs parfaitement maîtrisés, le résultat l'indique : il faut alors agir sur la moyenne ou sur le bruit résiduel.
+  Plans de Taguchi : les facteurs n'ont que quelques niveaux, sans loi continue. On saisit alors la proportion d'utilisation de chaque niveau (en %),
+  et la simulation tire les niveaux selon ces proportions. Elle calcule le rapport signal/bruit (RSB) et la moyenne avec le modèle additif de l'analyse
+  (termes conservés après regroupement), avec le bruit résiduel de ces analyses si la case est cochée. Les limites de spécification s'appliquent à la
+  moyenne prévue. Les dispersions obtenues sont celles du RSB et de la moyenne prévus, sans la dispersion entre répétitions d'un même essai.
+  L'optimisation robuste et la tolérance inverse ne sont pas proposées pour ce type de plan.
+  Les résultats sont ajoutés au rapport comme les autres.
 
 Rapport & Projet :
   Chaque résultat calculé est ajouté au rapport. L'onglet Rapport permet de choisir les résultats à inclure et d'exporter un rapport PDF. 
@@ -4187,6 +4550,11 @@ class Application:
             fam.construire(cadre).pack(fill="both", expand=True)
             self.familles[cle] = fam
             self.cadres[cle] = cadre
+        cadre_mc = ttk.Frame(self.nb)
+        self.nb.add(cadre_mc, text="6. Monte-Carlo")
+        self.cadre_mc = cadre_mc
+        self.page_mc = PageMonteCarlo(self, cadre_mc)
+        self.nb.bind("<<NotebookTabChanged>>", lambda e: self.page_mc.rafraichir() if self.nb.select() == str(self.cadre_mc) else None)
         self._page_rapport()
         self.nb.select(self.cadres[ONGLET_DEFAUT])
         aide = ttk.Frame(self.nb)
@@ -4385,7 +4753,9 @@ class Application:
                         self.statut("Échec du calcul.")
                     else:
                         zone.afficher(res)
-                        if res.optimum:
+                        if res.optimum and zone.nom == "montecarlo":
+                            self.page_mc.dernier_optimum = res.optimum
+                        elif res.optimum:
                             zone.famille.dernier_optimum = res.optimum
                         self.ajouter_journal(zone.famille, zone, res)
                         self.statut(res.conclusion or "Calcul terminé.")
@@ -4621,11 +4991,14 @@ class Application:
         for cle, heure, res, inclus in entrees:
             if cle in self.familles:
                 fam = self.familles[cle]
-                zone = fam.zones.get(getattr(res, "zone_nom", "") or res.commande)
+                nom_zone = getattr(res, "zone_nom", "") or res.commande
+                zone = self.page_mc.zone if nom_zone == "montecarlo" or res.commande in ("montecarlo", "robuste", "tolerance") else fam.zones.get(nom_zone)
                 self.journal.append(EntreeJournal(fam, zone, res, heure, inclus))
                 if zone is not None:                  # le dernier résultat de chaque sous-onglet y est réaffiché
                     zone.afficher(res)
-                    if res.optimum:
+                    if res.optimum and zone is self.page_mc.zone:
+                        self.page_mc.dernier_optimum = res.optimum
+                    elif res.optimum:
                         fam.dernier_optimum = res.optimum
         self._rafraichir_journal()
         self.chemin_projet = chemin
@@ -4641,6 +5014,7 @@ class Application:
         self.journal.clear()
         self._rafraichir_journal()
         self._fixer_meta_rapport({})
+        self.page_mc.reinitialiser()
 
     def nouveau(self):
         if (any(f.plan is not None for f in self.familles.values()) or self.journal) and \

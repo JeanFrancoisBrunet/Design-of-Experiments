@@ -9,7 +9,7 @@ suppressMessages(library(jsonlite))
 args_tous <- commandArgs(trailingOnly = FALSE)
 f_arg <- sub("^--file=", "", args_tous[grep("^--file=", args_tous)][1])
 rep_script <- dirname(normalizePath(f_arg))
-for (f in c("plans_doe.R", "moteur_doe.R", "graphiques_doe.R", "taguchi_doe.R"))
+for (f in c("plans_doe.R", "moteur_doe.R", "graphiques_doe.R", "taguchi_doe.R", "montecarlo_doe.R"))
   source(file.path(rep_script, f), encoding = "UTF-8")
 
 args <- commandArgs(trailingOnly = TRUE)
@@ -38,6 +38,9 @@ executer <- function(par, dossier) {
     prevision = if (ctx$famille == "taguchi") prevoir_taguchi(ctx, par) else prevoir_doe(ctx, par),
     optimisation = optimiser_doe(ctx, par),
     surfaces = surfaces_doe(ctx, par),
+    montecarlo = monte_carlo_doe(ctx, par),
+    robuste = robuste_doe(ctx, par),
+    tolerance = tolerance_doe(ctx, par),
     stop(sprintf("Commande inconnue : %s", cmd), call. = FALSE))
   r$ok <- TRUE; r$commande <- cmd
   r
