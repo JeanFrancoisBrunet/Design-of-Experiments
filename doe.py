@@ -17,8 +17,8 @@
 #  Windows     : Python 3.11+ (avec Tcl/Tk), R >= 4.2 (ou dossier R-portable à côté du programme) avec jsonlite ; pip install pillow reportlab openpyxl (openpyxl : facultatif, lecture des fichiers .xlsx)
 #  Lancement   : python3 doe.py   (Windows : py doe.py)
 #  Auteur  : Jean-François BRUNET – JFBConseils – Novembre & Décembre 2026
-#  Version : 0.10
-#  Rev.    : Décembre 2026 (validation)
+#  Version Année_MoisIndice : 2026_12A
+#  Rev.    : Décembre 2026 (protocole de validation) ;
 # =============================================================================
 
 import atexit
@@ -4490,7 +4490,7 @@ class Application:
         accueil = EcranAccueil(self.root)
         debut_accueil = time.time()
         ok, msg = verifier_r()
-        accueil.message(msg if not ok else "Chargement...")
+        accueil.message(msg if not ok else "vers. 2026_12A...")   # version du programme
         try:
             style = ttk.Style()
             if "clam" in style.theme_names():
@@ -4537,7 +4537,7 @@ class Application:
         ttk.Label(haut, text="Risque α des tests et intervalles :").pack(side="left", padx=(24, 4))
         ttk.Entry(haut, textvariable=self.v_alpha, width=7).pack(side="left")
         bas = ttk.Frame(self.root)
-        bas.pack(fill="x", side="bottom")                          # réservée avant le notebook : toujours visible
+        bas.pack(fill="x", side="bottom")                  # réservée avant le notebook : toujours visible
         self.v_statut = tk.StringVar()
         ttk.Label(bas, textvariable=self.v_statut, anchor="w").pack(side="left", fill="x", expand=True, padx=8, pady=4)
         self.barre = ttk.Progressbar(bas, mode="indeterminate", length=120)
