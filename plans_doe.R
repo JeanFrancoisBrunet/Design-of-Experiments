@@ -719,36 +719,43 @@ colonnes_interaction <- function(arr, ci, cj) {
   sort(unique(res))
 }
 
-# Recherche d'une affectation des facteurs aux colonnes (retour arrière)
-affecter_colonnes <- function(arr, niv_f, inter, tolere_fictif) {
+# Recherche d'une affectation des facteurs aux colonnes (retour arrière).
+# ordre : ordre de traitement des facteurs (les facteurs difficiles à changer d'abord) ;
+# pref  : ordre de préférence des colonnes (celles qui changent le moins de niveau d'abord).
+# Par défaut : ordre des facteurs et ordre des colonnes du tableau.
+affecter_colonnes <- function(arr, niv_f, inter, tolere_fictif, ordre = seq_along(niv_f), pref = seq_along(arr$niv)) {
   nf <- length(niv_f); nc <- length(arr$niv)
   noeuds <- 0L
   choix <- integer(nf)
   utilisees_ic <- integer(0)
   fictif <- logical(nf)
-  rec <- function(i) {
+  pos_de <- match(seq_len(nf), ordre)
+  rec <- function(pos) {
     noeuds <<- noeuds + 1L
     if (noeuds > 300000L) return(FALSE)
-    if (i > nf) return(TRUE)
-    cand <- which(arr$niv == niv_f[i] & !(seq_len(nc) %in% c(choix[seq_len(i - 1)], utilisees_ic)))
+    if (pos > nf) return(TRUE)
+    i <- ordre[pos]
+    pris <- c(choix[ordre[seq_len(pos - 1)]], utilisees_ic)
+    libres <- pref[!(pref %in% pris)]
+    cand <- libres[arr$niv[libres] == niv_f[i]]
     cand_f <- integer(0)
-    if (tolere_fictif && niv_f[i] == 2) cand_f <- which(arr$niv == 3 & !(seq_len(nc) %in% c(choix[seq_len(i - 1)], utilisees_ic)))
+    if (tolere_fictif && niv_f[i] == 2) cand_f <- libres[arr$niv[libres] == 3]
     for (c in c(cand, cand_f)) {
       choix[i] <<- c; fictif[i] <<- !(arr$niv[c] == niv_f[i])
       # interactions dont les deux facteurs sont maintenant affectés
       ok <- TRUE; ajout <- integer(0)
       for (it in inter) {
-        if (max(it) == i) {
+        if (max(pos_de[it]) == pos) {
           ci <- choix[it[1]]; cj <- choix[it[2]]
           cols <- colonnes_interaction(arr, ci, cj)
-          if (length(cols) == 0 || any(cols %in% c(choix[seq_len(i)], utilisees_ic, ajout))) { ok <- FALSE; break }
+          if (length(cols) == 0 || any(cols %in% c(choix[ordre[seq_len(pos)]], utilisees_ic, ajout))) { ok <- FALSE; break }
           ajout <- c(ajout, cols)
         }
       }
       if (ok) {
         sauv <- utilisees_ic
         utilisees_ic <<- c(utilisees_ic, ajout)
-        if (rec(i + 1)) return(TRUE)
+        if (rec(pos + 1)) return(TRUE)
         utilisees_ic <<- sauv
       }
     }
@@ -759,6 +766,11 @@ affecter_colonnes <- function(arr, niv_f, inter, tolere_fictif) {
   if (length(inter) && (is.null(arr$vecteurs))) return(NULL)
   if (rec(1)) list(colonnes = choix, fictif = fictif) else NULL
 }
+
+# Nombre de changements de niveau de chaque colonne, les essais étant pris dans l'ordre standard
+changements_colonnes <- function(arr) apply(arr$M, 2, function(v) sum(v[-1] != v[-length(v)]))
+
+NOMS_DIFFICULTE <- c("facile", "moyen", "difficile")
 
 plan_taguchi <- function(par) {
   fac <- par$facteurs
@@ -776,6 +788,10 @@ plan_taguchi <- function(par) {
     if (length(it) != 2 || any(it < 1 | it > k) || it[1] == it[2]) stop("Interaction invalide.", call. = FALSE)
     if (nv[it[1]] != nv[it[2]]) stop("Une interaction ne peut être étudiée qu'entre facteurs ayant le même nombre de niveaux.", call. = FALSE)
   }
+  # difficulté de changement du niveau (1 = facile, 2 = moyen, 3 = difficile) : les facteurs difficiles vont dans les colonnes qui changent le moins
+  dif <- vapply(fac, function(f) { v <- suppressWarnings(as.integer(f$difficulte %||% 1L)); if (length(v) != 1 || is.na(v) || v < 1 || v > 3) 1L else v }, 1L)
+  classer <- length(unique(dif)) > 1
+  ordre_f <- if (classer) order(-dif, seq_len(k)) else seq_len(k)
   choix_t <- par$tableau %||% "auto"
   candidats <- if (choix_t == "auto") names(ARRAYS)[order(vapply(ARRAYS, function(a) a$runs, 1))] else choix_t
   trouve <- NULL
@@ -783,7 +799,8 @@ plan_taguchi <- function(par) {
     arr <- obtenir_tableau(nm); arr$nom <- nm
     if (length(arr$niv) < k) next
     for (fict in c(FALSE, TRUE)) {
-      aff <- affecter_colonnes(arr, nv, inter, fict)
+      pref <- if (classer) order(changements_colonnes(arr), seq_along(arr$niv)) else seq_along(arr$niv)
+      aff <- affecter_colonnes(arr, nv, inter, fict, ordre_f, pref)
       if (!is.null(aff)) { trouve <- list(arr = arr, aff = aff); break }
     }
     if (!is.null(trouve)) break
@@ -819,6 +836,16 @@ plan_taguchi <- function(par) {
                                           " (facteur à deux niveaux placé dans une colonne à trois niveaux ; le troisième niveau reprend le premier, ce qui rompt légèrement l'orthogonalité)."))
   if (length(inter)) lg <- c(lg, "Interactions étudiées : " %+% paste(vapply(inter, function(it) paste0(noms[it[1]], " × ", noms[it[2]]), ""), collapse = " ; ") %+% ".")
   else if (is.null(arr$vecteurs) || arr$nom %in% c("L12", "L18")) lg <- c(lg, "Ce tableau répartit les interactions sur l'ensemble des colonnes : il n'est pas adapté à l'étude d'une interaction précise.")
+  if (classer) {
+    chg <- changements_colonnes(arr)
+    lg <- c(lg, "Facteurs classés du plus difficile au plus facile à changer, placés dans les colonnes qui changent le moins de niveau (colonne : nombre de changements de niveau sur l'ensemble des essais) :",
+            paste0("  ", vapply(ordre_f, function(i) sprintf("%s (%s) : colonne %d, %d changement(s)", noms[i], NOMS_DIFFICULTE[dif[i]], aff$colonnes[i], chg[aff$colonnes[i]]), "")))
+    # un facteur plus difficile ne doit pas être placé dans une colonne qui change davantage qu'un facteur plus facile
+    inverse <- character(0)
+    for (a in seq_len(k)) for (b in seq_len(k)) if (dif[a] > dif[b] && chg[aff$colonnes[a]] > chg[aff$colonnes[b]]) inverse <- c(inverse, sprintf("%s plus difficile que %s", noms[a], noms[b]))
+    if (length(inverse)) lg <- c(lg, "Attention : les interactions demandées n'ont pas permis de respecter strictement ce classement (" %+% paste(inverse, collapse = " ; ") %+% ").")
+    if (isTRUE(par$aleatoire)) lg <- c(lg, "L'ordre d'exécution est aléatoire : ce classement n'a d'effet que si les essais sont réalisés dans l'ordre standard (décocher l'ordre aléatoire).")
+  }
   if (isTRUE(par$aleatoire)) lg <- c(lg, "Ordre d'exécution : aléatoire (l'ordre standard est conservé dans la colonne « Ordre_standard »).")
   meta <- list(famille = "taguchi", tableau = arr$nom, colonnes = as.list(aff$colonnes), fictif = as.list(aff$fictif),
                interactions = intinfo, niveaux = lapply(niveaux, as.list))

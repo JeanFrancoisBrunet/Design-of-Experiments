@@ -394,6 +394,31 @@ class Plan:
             w.writerow(cols)
             for i in range(self.n):
                 w.writerow(["" if self.cols[c][i] is None else (fmt_export(self.cols[c][i])) for c in cols])
+            for ligne in (self.ligne_interactions(), self.ligne_difficultes()):
+                if ligne:
+                    w.writerow([ligne])
+
+    def ligne_interactions(self):
+        """« # Interactions : A × B, C × D » pour un plan de Taguchi avec interactions (relue à l'import pour retrouver les interactions)."""
+        if self.famille != "taguchi":
+            return ""
+        noms = self.noms_facteurs
+        paires = []
+        for it in (self.meta or {}).get("interactions") or []:
+            f = it.get("facteurs") if isinstance(it, dict) else None
+            if f and len(f) == 2 and all(1 <= int(x) <= len(noms) for x in f):
+                paires.append(f"{noms[int(f[0]) - 1]} × {noms[int(f[1]) - 1]}")
+        return "# Interactions : " + ", ".join(paires) if paires else ""
+
+    def ligne_difficultes(self):
+        """« # Difficulté : A=Difficile, B=Moyen » pour un plan de Taguchi dont certains facteurs sont plus difficiles à changer que d'autres
+        (relue à l'import ; les facteurs faciles ne sont pas listés)."""
+        if self.famille != "taguchi":
+            return ""
+        noms_dif = {c: l for l, c in DIFFICULTES}
+        morceaux = [f"{f['nom']}={noms_dif[int(f.get('difficulte') or 1)]}" for f in self.facteurs
+                    if isinstance(f, dict) and int(f.get("difficulte") or 1) in noms_dif and int(f.get("difficulte") or 1) > 1]
+        return "# Difficulté : " + ", ".join(morceaux) if morceaux else ""
 
     def vers_dict(self):
         return {"famille": self.famille, "facteurs": self.facteurs, "cols": self.cols, "meta": self.meta, "titre": self.titre,
@@ -600,8 +625,40 @@ def copier_presse_papiers(root, texte, contenu_html=None):
 
 def _entete_csv(texte):
     texte = texte.replace("\ufeff", "").replace("\r", "")
-    lignes = [l for l in texte.split("\n") if l.strip()]
+    lignes = [l for l in texte.split("\n") if l.strip() and not l.lstrip().startswith("#")]      # lignes de commentaire (#) ignorées
     return texte, lignes
+
+
+def interactions_du_texte(texte):
+    """Interactions d'un plan de Taguchi mémorisées dans la ligne « # Interactions : A × B, C × D » d'un plan exporté
+    -> liste de paires de noms de facteurs (liste vide s'il n'y en a pas)."""
+    paires = []
+    for l in texte.replace("\ufeff", "").replace("\r", "").split("\n"):
+        m = re.match(r'^\s*"?#\s*interactions\s*:\s*(.*)$', l, re.IGNORECASE)
+        if not m:
+            continue
+        for morceau in m.group(1).strip().strip('";\t ').split(","):
+            noms = [s.strip().strip('"') for s in re.split(r"\s*×\s*", morceau)]
+            if len(noms) == 2 and all(noms) and tuple(noms) not in paires:
+                paires.append((noms[0], noms[1]))
+    return paires
+
+
+def difficultes_du_texte(texte):
+    """Difficulté de changement des facteurs d'un plan de Taguchi exporté (ligne « # Difficulté : A=Difficile, B=Moyen ») -> {nom: 1, 2 ou 3}."""
+    codes = {l.lower(): c for l, c in DIFFICULTES}
+    res = {}
+    for l in texte.replace("\ufeff", "").replace("\r", "").split("\n"):
+        m = re.match(r'^\s*"?#\s*difficult[ée]\s*:\s*(.*)$', l, re.IGNORECASE)
+        if not m:
+            continue
+        for morceau in m.group(1).strip().strip('";\t ').split(","):
+            if "=" in morceau:
+                nom, niv = morceau.rsplit("=", 1)
+                c = codes.get(niv.strip().strip('"').lower())
+                if c and nom.strip().strip('"'):
+                    res[nom.strip().strip('"')] = c
+    return res
 
 
 def _separateur_csv(ligne):
@@ -782,7 +839,7 @@ def plan_depuis_csv(famille, noms_facteurs, texte):
         if any(len(f["niveaux"]) < 2 for f in facteurs):
             raise ErreurDOE("Un facteur du fichier ne prend qu'un seul niveau : ce n'est pas un plan de Taguchi.")
         meta = {"famille": "taguchi", "tableau": "L" + str(len(rangees)), "colonnes": list(range(1, len(facteurs) + 1)),
-                "fictif": [False] * len(facteurs), "interactions": [], "niveaux": [f["niveaux"] for f in facteurs]}
+                "fictif": [False] * len(facteurs), "interactions": [], "niveaux": [f["niveaux"] for f in facteurs], "reconstruit": True}
     if famille == "melange":
         meta = {"famille": "melange", "type_plan": "importé", "bornes_bas": [f["bas"] for f in facteurs], "bornes_haut": [f["haut"] for f in facteurs]}
     multi = detecter_multiniveaux(cols, facteurs, len(rangees)) if famille == "factoriel" else None
@@ -1622,6 +1679,31 @@ def choisir_fichier_ecriture(parent, **options):
         options["initialdir"], options["initialfile"] = str(p.parent), p.name
 
 
+def suivre_largeur(etiquette, conteneur, marge=24):
+    """Le texte d'une étiquette passe à la ligne à la largeur disponible de son conteneur (suit l'élargissement de la fenêtre)."""
+    def maj(e=None):
+        try:
+            larg = conteneur.winfo_width() - marge
+            if larg > 200:
+                etiquette.configure(wraplength=larg)
+        except Exception:
+            pass
+    conteneur.bind("<Configure>", maj, add="+")
+
+
+def placer_volet(pan, fraction, minimum=0, essai=0):
+    """Place le séparateur d'un PanedWindow à une fraction de sa taille ; réessaie tant que la zone n'est pas affichée."""
+    try:
+        horiz = str(pan.cget("orient")) == "horizontal"
+        taille = pan.winfo_width() if horiz else pan.winfo_height()
+        if taille < 200:
+            raise ValueError("zone non affichée")
+        pan.sashpos(0, max(int(taille * fraction), minimum))
+    except Exception:
+        if essai < 10:
+            pan.after(150, lambda: placer_volet(pan, fraction, minimum, essai + 1))
+
+
 class CadreDefilant:
     """Zone à défilement vertical ; les widgets se placent dans .interieur."""
 
@@ -2266,6 +2348,7 @@ MODELE_DEFAUT = {"criblage": "ordre1", "factoriel": "ordre2", "surface": "quadra
 TYPES_RSB = [("Plus grand est meilleur", "plus_grand"), ("Plus petit est meilleur", "plus_petit"),
              ("Cible nominale (moyenne et dispersion)", "nominal_1"), ("Cible nominale (dispersion seule)", "nominal_2")]
 BUTS = [("Maximiser", "max"), ("Minimiser", "min"), ("Atteindre une cible", "cible")]
+DIFFICULTES = [("Facile", 1), ("Moyen", 2), ("Difficile", 3)]       # difficulté de changer le niveau d'un facteur (plan de Taguchi)
 TABLEAUX_TAGUCHI = ["L4", "L8", "L9", "L12", "L16", "L18", "L25", "L27", "L32"]
 TYPES_SURFACE = [("Composite centré circonscrit (CCC)", "ccc"), ("Composite centré à faces centrées (CCF)", "ccf"),
                  ("Composite centré inscrit (CCI)", "cci"), ("Box-Behnken (3 à 5 facteurs)", "bb")]
@@ -2357,6 +2440,26 @@ class Famille:
         pan.add(droite, weight=5)
         self._definition(gauche)
         self._tableau(droite)
+        self._pan_plan, self._gauche_plan = pan, gauche
+        self._elargir_gauche(initial=True)
+
+    def _elargir_gauche(self, initial=False, essai=0):
+        """Donne au volet de gauche (facteurs et options) au moins la largeur dont son contenu a besoin ; ne le rétrécit jamais ensuite."""
+        pan = getattr(self, "_pan_plan", None)
+        if pan is None:
+            return
+        try:
+            pan.update_idletasks()
+            total = pan.winfo_width()
+            if total < 200:
+                raise ValueError("zone non affichée")
+            besoin = max(self._gauche_plan.winfo_reqwidth(), self.defil.interieur.winfo_reqwidth() + 44) + 14
+            cible = min(max(besoin, int(total * 0.36) if initial else 0), int(total * 0.62))
+            if initial or cible > pan.sashpos(0):
+                pan.sashpos(0, cible)
+        except Exception:
+            if essai < 10:
+                pan.after(150, lambda: self._elargir_gauche(initial, essai + 1))
 
     def _definition(self, parent):
         tk, ttk = self.app.tk, self.app.ttk
@@ -2451,6 +2554,8 @@ class Famille:
         self.liste_inter = self.app.tk.Listbox(cad, height=3, width=34, exportselection=False)
         self.liste_inter.grid(row=1, column=0, columnspan=3, sticky="ew", padx=3, pady=3)
         ttk.Button(cad, text="Retirer", command=self.retirer_interaction).grid(row=1, column=3, padx=3)
+        self.v_note_inter = self.app.tk.StringVar()
+        ttk.Label(cad, textvariable=self.v_note_inter, foreground="#666666", wraplength=420, justify="left").grid(row=2, column=0, columnspan=4, sticky="w", padx=3)
         self._commun(p, 3, centres=False, repetitions=False)
 
     def _options_surface(self, p):
@@ -2594,7 +2699,8 @@ class Famille:
             i = len(self.lignes_fact)
             m = self.cle == "melange"
             self.lignes_fact.append({"nom": tk.StringVar(value=f"{self.cfg['nom']} {lettre(i)}"), "a": tk.StringVar(value="0" if m else ""),
-                                     "b": tk.StringVar(value="1" if m else ""), "niv": tk.StringVar(), "n3": tk.BooleanVar(value=False)})
+                                     "b": tk.StringVar(value="1" if m else ""), "niv": tk.StringVar(), "n3": tk.BooleanVar(value=False),
+                                     "dif": tk.StringVar(value=DIFFICULTES[0][0])})
         del self.lignes_fact[n:]
         self._dessiner_facteurs()
         self._maj_fractions()
@@ -2603,12 +2709,19 @@ class Famille:
             self._maj_liste_inter()
 
     def _dessiner_facteurs(self):
+        self._dessiner_facteurs_sans_largeur()
+        try:
+            self.defil.frame.after_idle(self._elargir_gauche)
+        except Exception:
+            pass
+
+    def _dessiner_facteurs_sans_largeur(self):
         ttk = self.app.ttk
         inner = self.defil.interieur
         for w in inner.winfo_children():
             w.destroy()
         if self.cle == "taguchi":
-            ent = ["", "Nom", "Niveaux (séparés par des points-virgules)"]
+            ent = ["", "Nom", "Niveaux (séparés par des points-virgules)", "Changement du niveau"]
         elif self.cle == "melange":
             ent = ["", "Nom", "Borne basse", "Borne haute"]
         else:
@@ -2625,6 +2738,7 @@ class Famille:
             ttk.Entry(inner, textvariable=v["nom"], width=18).grid(row=i + 1, column=1, padx=3, pady=1)
             if self.cle == "taguchi":
                 ttk.Entry(inner, textvariable=v["niv"], width=26).grid(row=i + 1, column=2, padx=3, pady=1)
+                ttk.Combobox(inner, textvariable=v["dif"], state="readonly", width=9, values=[l for l, _ in DIFFICULTES]).grid(row=i + 1, column=3, padx=3, pady=1)
             else:
                 ttk.Entry(inner, textvariable=v["a"], width=10).grid(row=i + 1, column=2, padx=3, pady=1)
                 ttk.Entry(inner, textvariable=v["b"], width=10).grid(row=i + 1, column=3, padx=3, pady=1)
@@ -2682,7 +2796,7 @@ class Famille:
                     raise ErreurDOE(f"« {nom} » : 2, 3 ou 5 niveaux sont pris en charge.")
                 if len(set(niv)) != len(niv):
                     raise ErreurDOE(f"« {nom} » : les niveaux doivent être différents.")
-                res.append({"nom": nom, "niveaux": niv})
+                res.append({"nom": nom, "niveaux": niv, "difficulte": code_de(v["dif"].get(), DIFFICULTES) if v["dif"].get() else 1})
             elif self.cle == "melange":
                 lo, hi = lire_nombre(a or "0", f"la borne basse de « {nom} »"), lire_nombre(b or "1", f"la borne haute de « {nom} »")
                 if lo < 0 or hi > 1 or lo > hi:
@@ -2806,10 +2920,23 @@ class Famille:
         self.cb_ib.configure(values=n)
 
     def _maj_liste_inter(self):
+        if self.cle != "taguchi" or not hasattr(self, "liste_inter"):
+            return
         n = self._noms_saisis()
         self.liste_inter.delete(0, "end")
         for a, b in self.interactions:
-            self.liste_inter.insert("end", f"{n[a]} × {n[b]}")
+            if a < len(n) and b < len(n):
+                self.liste_inter.insert("end", f"{n[a]} × {n[b]}")
+        self.v_note_inter.set("Plan importé : les interactions de cette liste sont prises en compte par l'analyse (à relancer après modification)."
+                              if self._plan_reconstruit() else "")
+
+    def _plan_reconstruit(self):
+        return self.cle == "taguchi" and self.plan is not None and bool((self.plan.meta or {}).get("reconstruit"))
+
+    def _synchroniser_interactions(self):
+        """Pour un plan de Taguchi importé (colonnes du tableau inconnues), la liste d'interactions du formulaire est celle de l'analyse."""
+        if self._plan_reconstruit():
+            self.plan.meta["interactions"] = [{"facteurs": [a + 1, b + 1], "colonnes": []} for a, b in self.interactions]
 
     def ajouter_interaction(self):
         from tkinter import messagebox
@@ -2822,12 +2949,14 @@ class Famille:
             return
         if (a, b) not in self.interactions:
             self.interactions.append((a, b))
+        self._synchroniser_interactions()
         self._maj_liste_inter()
 
     def retirer_interaction(self):
         sel = self.liste_inter.curselection()
         if sel:
             del self.interactions[sel[0]]
+            self._synchroniser_interactions()
             self._maj_liste_inter()
 
     # ------------------------------------------------------------------ génération
@@ -2853,6 +2982,7 @@ class Famille:
             plan.ajouter_reponse("Y1")
         self.v_rep.set("")
         self.dernier_optimum = None
+        self._maj_liste_inter()
         self.afficher_plan()
         self.maj_formulaires()
         self.app.statut(f"Plan généré : {plan.n} essais.")
@@ -2885,10 +3015,15 @@ class Famille:
         else:
             self._etat_options()
 
-    def effacer_plan(self):
-        if boite_dialogue(self.app.root, TITRE, "Effacer le plan et les réponses saisies, et remettre les facteurs et les options à leurs valeurs initiales ?",
-                          ("Effacer", "Annuler"), defaut=1) != 0:
+    def effacer_plan(self, confirmer=True, avec_resultats=False):
+        if confirmer and boite_dialogue(self.app.root, TITRE,
+                                        "Effacer le plan, les réponses saisies, et réinitialiser les facteurs et options ?"
+                                        + ("\nLes résultats de cet onglet seront aussi retirés du rapport." if avec_resultats else ""),
+                                        ("Effacer", "Annuler"), defaut=1) != 0:
             return
+        if avec_resultats:
+            self.app.journal[:] = [e for e in self.app.journal if e.famille is not self]
+            self.app._rafraichir_journal()
         self.plan = None
         self.reinitialiser_formulaire()
         self.dernier_optimum = None
@@ -3280,7 +3415,7 @@ class Famille:
         except (ErreurDOE, OSError) as e:
             messagebox.showerror(TITRE, str(e))
             return
-        self._finir_import(plan, noms, remarques, reconstruit)
+        self._finir_import(plan, noms, remarques, reconstruit, texte)
 
     def _proposer_remplacement(self, texte, motif):
         """Le fichier décrit un autre plan que celui affiché : remplacement du plan par celui du fichier (après confirmation)."""
@@ -3295,11 +3430,15 @@ class Famille:
             messagebox.showerror(TITRE, str(e))
             return
         remarques.insert(0, "\nLe plan précédent a été remplacé par celui du fichier.")
-        self._finir_import(plan, noms, remarques, True)
+        self._finir_import(plan, noms, remarques, True, texte)
 
-    def _finir_import(self, plan, noms, remarques, reconstruit):
+    def _finir_import(self, plan, noms, remarques, reconstruit, texte=""):
         from tkinter import messagebox
         if reconstruit:
+            if self.cle == "taguchi":                 # difficulté de changement des facteurs, relue dans le fichier exporté
+                dif = difficultes_du_texte(texte)
+                for f in plan.facteurs:
+                    f["difficulte"] = dif.get(f["nom"], 1)
             self.restaurer(plan)                      # aligne aussi le tableau « Facteurs » sur le fichier
             self.v_rep.set("")
             deduit = options_deduites(plan)
@@ -3323,6 +3462,22 @@ class Famille:
                 nr = len([c for c in plan.cols if c not in SYSTEME and c not in plan.noms_facteurs])
                 self.opt["nrep"].set(str(max(1, nr)))
                 self.opt["tableau"].set("Automatique")
+                # interactions : relues dans la ligne « # Interactions : … » du fichier exporté
+                noms_f = plan.noms_facteurs
+                idx = []
+                for a, b in interactions_du_texte(texte):
+                    if a in noms_f and b in noms_f and a != b:
+                        t = tuple(sorted((noms_f.index(a), noms_f.index(b))))
+                        if t not in idx:
+                            idx.append(t)
+                self.interactions = idx
+                plan.meta["interactions"] = [{"facteurs": [a + 1, b + 1], "colonnes": []} for a, b in idx]
+                self._maj_liste_inter()
+                if idx:
+                    remarques.insert(0, "Interactions retrouvées dans le fichier : " + " ; ".join(f"{noms_f[a]} × {noms_f[b]}" for a, b in idx) + ".\n")
+                else:
+                    remarques.insert(0, "Aucune interaction dans le fichier : pour en étudier, les ajouter dans « Interactions à étudier » (onglet Plan) ; "
+                                        "l'analyse les prend en compte.\n")
             lib = []
             if self.cle == "taguchi":
                 lib.append(f"{len(plan.facteurs)} facteur(s) à niveaux " + " / ".join(str(len(f["niveaux"])) for f in plan.facteurs) + f", {plan.n} essais")
@@ -3840,6 +3995,7 @@ class Famille:
                 v["nom"].set(f["nom"])
                 if self.cle == "taguchi":
                     v["niv"].set(" ; ".join(str(x) for x in f["niveaux"]))
+                    v["dif"].set(next((l for l, c in DIFFICULTES if c == f.get("difficulte", 1)), DIFFICULTES[0][0]))
                 elif self.cle == "melange":
                     v["a"].set(fmt_nombre(f["bas"], 8))
                     v["b"].set(fmt_nombre(f["haut"], 8))
@@ -3854,6 +4010,14 @@ class Famille:
             if self.cle == "factoriel" and (plan.meta or {}).get("niveaux") == 3:
                 self.opt["type"].set(TYPE_3N)
                 self._etat_options()
+            if self.cle == "taguchi":
+                paires = []
+                for it in (plan.meta or {}).get("interactions") or []:
+                    f = it.get("facteurs") if isinstance(it, dict) else None
+                    if f and len(f) == 2 and 1 <= int(f[0]) <= len(plan.facteurs) and 1 <= int(f[1]) <= len(plan.facteurs):
+                        paires.append(tuple(sorted((int(f[0]) - 1, int(f[1]) - 1))))
+                self.interactions = list(dict.fromkeys(paires))
+        self._maj_liste_inter()
         self.dernier_optimum = None
         self.afficher_plan()
         self.maj_formulaires()
@@ -3884,10 +4048,20 @@ class PageMonteCarlo:
         self.v_n, self.v_graine = tk.StringVar(value="10000"), tk.StringVar(value="12345")
         self.v_bruit = tk.BooleanVar(value=True)
         self.v_obj = tk.StringVar(value=OBJECTIFS_ROBUSTE[0][0])
+        barre = ttk.Frame(parent)                      # boutons d'action : hors du volet défilant, donc toujours visibles
+        barre.pack(fill="x", padx=8, pady=(6, 2))
         pan = ttk.PanedWindow(parent, orient="vertical")
         pan.pack(fill="both", expand=True, padx=2, pady=2)
         haut = CadreDefilant(pan)
         pan.add(haut.frame, weight=2)
+        # le volet des spécifications et options est affiché presque en entier, dès que l'onglet est affiché pour la première fois
+        etat_volet = {"fait": False}
+
+        def _placer_une_fois(_e=None):
+            if not etat_volet["fait"]:
+                etat_volet["fait"] = True
+                pan.after(120, lambda: placer_volet(pan, 0.66))
+        pan.bind("<Map>", _placer_une_fois, add="+")
         corps = haut.interieur
         cad = ttk.LabelFrame(corps, text="Modèle utilisé (c.f. l'onglet Analyse du plan choisi)")
         cad.pack(fill="x", padx=6, pady=(6, 3))
@@ -3899,13 +4073,17 @@ class PageMonteCarlo:
         self.cb_rep = ttk.Combobox(cad, textvariable=self.v_rep, state="readonly", width=18)
         self.cb_rep.grid(row=0, column=3, sticky="w")
         self.cb_rep.bind("<<ComboboxSelected>>", lambda e: self.rafraichir())
-        ttk.Label(cad, textvariable=self.v_txt, foreground="#555555", wraplength=1000, justify="left").grid(row=1, column=0, columnspan=6, sticky="w", padx=6, pady=(0, 4))
+        lbl_txt = ttk.Label(cad, textvariable=self.v_txt, foreground="#555555", wraplength=1000, justify="left")
+        lbl_txt.grid(row=1, column=0, columnspan=6, sticky="w", padx=6, pady=(0, 4))
+        suivre_largeur(lbl_txt, cad)
         self.cad_fact = ttk.LabelFrame(corps, text="Variabilité des facteurs (valeurs réelles : moyenne et écart-type de chaque loi)")
         self.cad_fact.pack(fill="x", padx=6, pady=3)
         self.frm_fact = ttk.Frame(self.cad_fact)
         self.frm_fact.pack(fill="x", padx=6, pady=4)
         self.v_note = tk.StringVar()
-        ttk.Label(self.cad_fact, foreground="#666666", wraplength=1000, justify="left", textvariable=self.v_note).pack(anchor="w", padx=6, pady=(0, 4))
+        lbl_note = ttk.Label(self.cad_fact, foreground="#666666", wraplength=1000, justify="left", textvariable=self.v_note)
+        lbl_note.pack(anchor="w", padx=6, pady=(0, 4))
+        suivre_largeur(lbl_note, self.cad_fact)
         cad2 = ttk.LabelFrame(corps, text="Spécifications et options")
         cad2.pack(fill="x", padx=6, pady=3)
         for c, (t, v, w) in enumerate((("Limite inférieure", self.v_lsl, 9), ("Limite supérieure", self.v_usl, 9), ("Cible", self.v_cible, 9), ("Cpk visé (tolérance)", self.v_cpk, 7))):
@@ -3918,8 +4096,6 @@ class PageMonteCarlo:
         ttk.Checkbutton(cad2, text="Ajouter le bruit résiduel du modèle (écart-type résiduel S)", variable=self.v_bruit).grid(row=1, column=4, columnspan=4, sticky="w", padx=10)
         ttk.Label(cad2, text="Objectif de l'optimisation robuste").grid(row=2, column=0, columnspan=2, padx=(10, 4), pady=4, sticky="e")
         ttk.Combobox(cad2, textvariable=self.v_obj, state="readonly", width=48, values=[l for l, _ in OBJECTIFS_ROBUSTE]).grid(row=2, column=2, columnspan=5, sticky="w")
-        barre = ttk.Frame(corps)
-        barre.pack(fill="x", padx=6, pady=(3, 6))
         ttk.Button(barre, text="Simuler", command=lambda: self.lancer("montecarlo")).pack(side="left")
         self.btn_rob = ttk.Button(barre, text="Optimisation robuste", command=lambda: self.lancer("robuste"))
         self.btn_rob.pack(side="left", padx=6)
@@ -4047,6 +4223,40 @@ class PageMonteCarlo:
             for q, nv in enumerate(niv):
                 ttk.Label(cad, text=nv).pack(side="left", padx=(4, 2))
                 ttk.Entry(cad, textvariable=v["p%d" % q], width=7).pack(side="left", padx=(0, 6))
+            self._lier_proportions(v, len(niv))
+
+    @staticmethod
+    def _lier_proportions(v, n):
+        """Le total des proportions d'un facteur reste égal à 100 % : modifier un niveau répartit le reste sur les autres
+        (avec deux niveaux, l'autre vaut 100 − x ; sinon les autres gardent leurs proportions relatives)."""
+        garde = {"actif": False}
+
+        def maj(q):
+            def f(*_):
+                if garde["actif"]:
+                    return
+                try:
+                    x = float(v["p%d" % q].get().replace(",", ".").strip())
+                except ValueError:
+                    return
+                if not 0 <= x <= 100:
+                    return
+                autres = [r for r in range(n) if r != q]
+                try:
+                    cur = [max(0.0, float(v["p%d" % r].get().replace(",", ".").strip())) for r in autres]
+                except ValueError:
+                    cur = [1.0] * len(autres)
+                somme = sum(cur)
+                nouv = [(100 - x) * c / somme if somme > 0 else (100 - x) / len(autres) for c in cur]
+                garde["actif"] = True
+                try:
+                    for r, val in zip(autres, nouv):
+                        v["p%d" % r].set(fmt_nombre(val, 4))
+                finally:
+                    garde["actif"] = False
+            return f
+        for q in range(n):
+            v["p%d" % q].trace_add("write", maj(q))
 
     # ------------------------------------------------------------------ calculs
     def _nombre(self, var, nom, obligatoire=False):
@@ -4174,6 +4384,10 @@ class PageMonteCarlo:
     def reinitialiser(self):
         self.dernier_optimum = None
         self.memo = {}
+        for v, d in ((self.v_lsl, ""), (self.v_usl, ""), (self.v_cible, ""), (self.v_cpk, "1,33"), (self.v_n, "10000"), (self.v_graine, "12345")):
+            v.set(d)
+        self.v_bruit.set(True)
+        self.v_obj.set(OBJECTIFS_ROBUSTE[0][0])
         self.zone.reinitialiser()
         self.rafraichir()
 
@@ -4196,8 +4410,11 @@ Chaque famille de plans suit les mêmes étapes, dans les sous-onglets :
      faut les conserver ou les effacer. Si le fichier correspond au plan affiché, seules les réponses sont ajoutées. 
      Sans plan affiché, le plan est reconstruit à partir du fichier (sans alias ni générateurs d'origine). 
      Les en-têtes d'autres logiciels sont reconnus (OrdreStd, OrdEssai, Blocs, PtCentr : 1 = point du plan, 0 = point central). 
-     Pour Taguchi, le plan est reconstruit depuis le fichier (facteurs et niveaux lus dans les colonnes). Pour un mélange, les composants sont reconnus
-     dans le fichier (colonnes dont la somme vaut 1 sur chaque ligne).
+     Pour Taguchi, le plan est reconstruit depuis le fichier (facteurs et niveaux lus dans les colonnes) ; les interactions déclarées à la création sont
+     retrouvées grâce à la ligne « # Interactions : … » qui termine le CSV exporté (ligne de commentaire, ignorée comme donnée : la conserver telle quelle
+     dans le tableur) ; la ligne « # Difficulté : … » (facteurs moyens ou difficiles à changer) est relue de la même façon ; sans ces lignes, déclarer
+     les interactions dans « Interactions à étudier » avant d'analyser et régler la colonne « Changement du niveau ». Pour un mélange, les composants sont
+     reconnus dans le fichier (colonnes dont la somme vaut 1 sur chaque ligne).
   2. Analyse : choisir la réponse et le modèle ; le programme fournit l'ANOVA, les effets, les graphiques, les équations et le diagnostic des résidus.
      Sans degré de liberté pour l'erreur, les effets sont évalués par la méthode de Lenth et les intervalles ne sont pas calculables.
   3. Graphiques du modèle (factoriel, surface, mélange) : lignes de niveau, surface 3D ou diagramme ternaire.
@@ -4232,14 +4449,21 @@ Familles de Plans :
               par facteur, et de mélanger des facteurs à 2 et 3 niveaux dans un même plan. 
               Chaque colonne du tableau reçoit un facteur, et les colonnes restantes peuvent recevoir des interactions déclarées à l'avance ou rester 
               libres pour estimer l'erreur. Le programme choisit le plus petit tableau qui convient. 
+              
               Ce qui distingue Taguchi, c'est le rapport signal/bruit : il mesure en une seule valeur la performance et la régularité de la réponse
               (plus grand, plus petit, valeur cible…). On cherche ensuite les niveaux de chaque facteur qui le maximisent, ce qui rend le procédé 
-              robuste face aux variations qu'on ne maîtrise pas. L'analyse fournit l'ANOVA, la contribution de chaque facteur, les niveaux optimaux 
-              et un intervalle de confirmation à vérifier par un essai.
+              robuste face aux variations qu'on ne maîtrise pas. 
+              L'analyse fournit l'ANOVA, la contribution de chaque facteur, les niveaux optimaux, l'équation du modèle (RSB et moyenne) et un intervalle
+              de confirmation à vérifier par un essai. 
+              L'équation est la constante plus l'effet du niveau choisi pour chaque terme retenu ; quand tous les facteurs retenus ont deux niveaux, 
+              elle est aussi donnée en variables codées (−1 / +1).
+              Difficulté des changements : la colonne « Changement du niveau » précise si un facteur est facile, moyen ou difficile à modifier d'un essai 
+              à l'autre (la chauffe d'un four, une cuve à vider, un % de diluant…). Les facteurs difficiles sont placés dans les colonnes du tableau qui 
+              changent le moins de niveau (souvent la première colonne ne change qu'une fois), ce qui réduit le nombre de réglages à refaire si les essais
+              sont exécutés dans l'ordre standard ; avec l'ordre aléatoire, le classement n'a pas d'effet sur l'ordre des essais. Les interactions demandées
+              peuvent empêcher de respecter strictement le classement : le plan l'indique. Un plan importé n'a plus ces informations de construction.
   
-  Surface   : plans composites centrés et Box-Behnken, modèle du second degré, point stationnaire, optimisation ;
-               
-              Plans Composites Vs Plans de Box-Behnken : ils ont pour objectif de modélisation - d'obtenir un polynôme de second degré.
+  Surface   : Plans Composites Vs Plans de Box-Behnken : ils ont pour objectif de modélisation - d'obtenir un polynôme de second degré.
                 Avantages - Plans Composites : ce sont des extensions des plans factoriels à 2 niveaux ;
                                                ils ont une meilleure précision sur les coefficients ;
                                                ils comportent moins d'essais pour les plans de plus de 4 facteurs.
@@ -4296,7 +4520,7 @@ Résolution :
   Pour lever le doute, on peut appliquer le principe d'hérédité :
        "pour qu'une interaction soit active, il faut qu'au moins un des facteurs qui la composent soit actif" ;
        ainsi plus les facteurs qui composent une interaction sont actifs, plus l'interaction a des chances d'être elle-même active
-       (ce principe est une généralité qui accepte des exceptions).
+       (attention ce principe est une généralité qui accepte des exceptions).
 
 
 Plan Aléatoire :
@@ -4400,29 +4624,41 @@ Simulation Monte-Carlo :
   La simulation permet de mesurer comment la variabilité des facteurs (réglages, dérives, tolérances) se transmet à la réponse. Il reprend le modèle
   de l'onglet Analyse du plan choisi (même modèle, même réduction, mêmes covariables) et l'évalue directement : le plan doit donc avoir des réponses
   renseignées.
+  
   Pour chaque facteur, choisir une loi (normale, uniforme, triangulaire, normale tronquée au domaine expérimenté, ou fixe) et saisir sa moyenne et son
   écart-type en valeurs réelles ; pour une loi uniforme ou triangulaire, l'écart-type fixe la largeur de la loi. Un facteur qualitatif se règle par
   la proportion de son premier niveau ; les composants d'un mélange sont tirés puis ramenés à une somme égale à 1.
+  
   La case « Ajouter le bruit résiduel du modèle » ajoute à chaque tirage un écart aléatoire d'écart-type S (l'écart-type résiduel de l'analyse) :
   sans elle, seule la variabilité des facteurs est simulée et la dispersion de la réponse est sous-estimée. La graine rend la simulation reproductible.
+  
   - Simuler : statistiques de la réponse (moyenne, écart-type, percentiles), histogramme, et, si des limites de spécification sont saisies,
     pourcentage et ppm hors spécification, Cp et Cpk. Le Cpk est calculé avec la moyenne et l'écart-type de la réponse simulée.
     Le tableau « Contribution à la variance » donne la part de la variance de la réponse due à chaque facteur seul, aux interactions et au bruit :
     il indique les facteurs à maîtriser en priorité. Le tableau « Facteurs hors du domaine » signale la part des tirages qui sortent de la zone
     expérimentée : le modèle y extrapole et les résultats sont alors peu fiables.
-  - Optimisation robuste : cherche les moyennes des facteurs cochés « Ajustable » pour maximiser le Cpk, minimiser la perte quadratique
-    E[(Y − cible)²] ou minimiser l'écart-type de la réponse, les écarts-types saisis restant inchangés. Les moyennes sont limitées de façon que les
-    tirages restent dans le domaine expérimenté. Le résultat compare le réglage actuel et le réglage robuste sur les mêmes tirages ; le bouton
+  
+  - Optimisation robuste : cherche les moyennes des facteurs cochés « Ajustable » pour maximiser le Cpk, minimiser la perte quadratique (fonction perte
+    de Taguchi) E[(Y − cible)²] ou minimiser l'écart-type de la réponse, les écarts-types saisis restant inchangés. Les moyennes sont limitées de façon
+    que les tirages restent dans le domaine expérimenté. Le résultat compare le réglage actuel et le réglage robuste sur les mêmes tirages ; le bouton
     « Reprendre le réglage robuste comme moyennes » reporte ce réglage dans le tableau pour le simuler. Un essai de confirmation reste nécessaire.
+  
   - Tolérance inverse : pour un Cpk visé, donne les écarts-types maximaux admissibles, d'une part si tous les écarts-types varient dans la même
     proportion, d'autre part facteur par facteur (les autres restant à leur valeur saisie). Si le Cpk visé n'est pas atteignable même avec des
     facteurs parfaitement maîtrisés, le résultat l'indique : il faut alors agir sur la moyenne ou sur le bruit résiduel.
-  Plans de Taguchi : les facteurs n'ont que quelques niveaux, sans loi continue. On saisit alors la proportion d'utilisation de chaque niveau (en %),
-  et la simulation tire les niveaux selon ces proportions. Elle calcule le rapport signal/bruit (RSB) et la moyenne avec le modèle additif de l'analyse
-  (termes conservés après regroupement), avec le bruit résiduel de ces analyses si la case est cochée. Les limites de spécification s'appliquent à la
-  moyenne prévue. Les dispersions obtenues sont celles du RSB et de la moyenne prévus, sans la dispersion entre répétitions d'un même essai.
+  
+  Plans de Taguchi : les facteurs n'ont que quelques niveaux, sans loi continue. On saisit alors la proportion d'utilisation de chaque niveau (en %) ;
+  les proportions d'un même facteur sont liées (leur total reste égal à 100 %) : modifier un niveau met les autres à jour. La simulation tire les niveaux
+  selon ces proportions. Elle calcule le rapport signal/bruit (RSB) et la moyenne avec le modèle additif de l'analyse (termes conservés après regroupement),
+  avec le bruit résiduel de ces analyses si la case est cochée. Les limites de spécification s'appliquent à la moyenne prévue. Les dispersions obtenues sont
+  celles du RSB et de la moyenne prévus, sans la dispersion entre répétitions d'un même essai.
   L'optimisation robuste et la tolérance inverse ne sont pas proposées pour ce type de plan.
   Les résultats sont ajoutés au rapport comme les autres.
+
+Nouveau projet / Effacer l'onglet :
+  « Nouveau projet » efface tout : plans, facteurs, interactions, options, réponses, résultats, simulation et rapport (le risque α revient à 0,05).
+  « Effacer l'onglet » ne vide que l'onglet affiché : plan, facteurs, options, réponses et résultats d'un plan (ses résultats sont aussi retirés du rapport),
+  réglages et résultats de la simulation Monte-Carlo, ou contenu du rapport. Une confirmation est demandée.
 
 Rapport & Projet :
   Chaque résultat calculé est ajouté au rapport. L'onglet Rapport permet de choisir les résultats à inclure et d'exporter un rapport PDF. 
@@ -4505,8 +4741,8 @@ class Application:
             pass
         self._construire()
         self.root.update_idletasks()
-        w = min(1280, self.root.winfo_screenwidth() - 60)
-        h = min(900, self.root.winfo_screenheight() - 80)
+        w = min(1700, self.root.winfo_screenwidth() - 60)       # init 1280, puis 1500
+        h = min(1200, self.root.winfo_screenheight() - 80)      # init  900, puis  980
         self.root.geometry(f"{w}x{h}+20+10")
         self.root.minsize(900, 640)
         if EST_WINDOWS:
@@ -4532,6 +4768,7 @@ class Application:
         haut = ttk.Frame(self.root)
         haut.pack(fill="x", padx=8, pady=(6, 0))
         ttk.Button(haut, text="Nouveau projet", command=self.nouveau).pack(side="left")
+        ttk.Button(haut, text="Effacer l'onglet", command=self.effacer_onglet).pack(side="left", padx=4)
         ttk.Button(haut, text="Ouvrir un projet…", command=self.ouvrir).pack(side="left", padx=4)
         ttk.Button(haut, text="Enregistrer le projet…", command=self.enregistrer).pack(side="left")
         ttk.Label(haut, text="Risque α des tests et intervalles :").pack(side="left", padx=(24, 4))
@@ -4768,6 +5005,7 @@ class Application:
     def _page_rapport(self):
         tk, ttk = self.tk, self.ttk
         f = ttk.Frame(self.nb)
+        self.cadre_rapport = f
         self.nb.add(f, text="Rapport")
         ttk.Label(f, wraplength=1220, justify="left",
                   text="Tous les résultats sont ajoutés ici. Saisir ensuite le titre, l'auteur et les conclusions du rapport, cliquer dans la colonne « Inclure » pour sélectionner ou pas un résultat (☑ = dans le rapport PDF), ▲ ▼ pour changer l'ordre des résultats dans le rapport, « Retirer » pour supprimer ; et un double-clic pour revoir un résultat.").pack(anchor="w", padx=8, pady=(8, 4))
@@ -5009,13 +5247,40 @@ class Application:
     def _vider_tout(self):
         for f in self.familles.values():
             f.plan = None
+            f.reinitialiser_formulaire()                       # facteurs, interactions et options remis à leurs valeurs initiales
             f.dernier_optimum = None
             f.afficher_plan()
             f.maj_formulaires()
+        self.v_alpha.set("0,05")
         self.journal.clear()
         self._rafraichir_journal()
         self._fixer_meta_rapport({})
         self.page_mc.reinitialiser()
+
+    def effacer_onglet(self):
+        """Efface les données de l'onglet affiché : plan (facteurs, options, réponses, résultats), simulation Monte-Carlo ou rapport."""
+        courant = self.nb.select()
+        for cle, cadre in self.cadres.items():
+            if courant == str(cadre):
+                self.familles[cle].effacer_plan(confirmer=True, avec_resultats=True)
+                return
+        if courant == str(self.cadre_mc):
+            if boite_dialogue(self.root, TITRE, "Effacer les réglages et les résultats de la simulation Monte-Carlo ?", ("Effacer", "Annuler"), defaut=1) != 0:
+                return
+            self.journal[:] = [e for e in self.journal if e.zone is not self.page_mc.zone]
+            self._rafraichir_journal()
+            self.page_mc.reinitialiser()
+            self.statut("Onglet Monte-Carlo effacé.")
+        elif courant == str(self.cadre_rapport):
+            if boite_dialogue(self.root, TITRE, "Effacer le rapport (titre, auteur, conclusions et liste des résultats) ?", ("Effacer", "Annuler"), defaut=1) != 0:
+                return
+            self.journal.clear()
+            self._rafraichir_journal()
+            self._fixer_meta_rapport({})
+            self.statut("Rapport effacé.")
+        else:
+            from tkinter import messagebox
+            messagebox.showinfo(TITRE, "Il n'y a rien à effacer dans cet onglet.")
 
     def nouveau(self):
         if (any(f.plan is not None for f in self.familles.values()) or self.journal) and \

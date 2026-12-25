@@ -166,6 +166,60 @@ intervalle_confirmation <- function(A, N, alpha, r) {
   c(conf = sqrt(Fq * A$ve * (1 / neff + 1 / r)), pop = sqrt(Fq * A$ve / neff))
 }
 
+# Équation du modèle ajusté (termes retenus) : constante + effet de chaque terme au niveau choisi.
+# Retourne des lignes de texte et un tableau (Terme, Niveau, Effet) ; si tous les termes retenus portent sur des facteurs à deux niveaux
+# (interactions avec leurs deux facteurs), l'équation est aussi donnée en variables codées −1 / +1.
+signe_fr <- function(v, d = 4, esp = TRUE) paste0(ifelse(v < 0, "−", "+"), if (esp) " " else "", fr(abs(v), d))
+equation_taguchi <- function(ctx, P, A, nom_y) {
+  noms <- ctx$noms
+  ret <- A$retenus
+  d <- A$fit$model
+  mu <- mean(d$y)
+  if (!length(ret))
+    return(list(lignes = sprintf("%s = %s  (aucun terme retenu : tous les effets sont regroupés dans l'erreur).", nom_y, fr(mu, 5)), tab = NULL))
+  termes <- P$termes[ret]
+  rhs <- paste(vapply(termes, `[[`, "", "formule"), collapse = " + ")
+  vars_f <- sort(unique(unlist(lapply(termes, `[[`, "vars"))))
+  ctr <- setNames(rep(list("contr.sum"), length(vars_f)), paste0("f", vars_f))
+  fit <- stats::lm(stats::as.formula(paste("y ~", rhs)), d, contrasts = ctr)
+  dc <- stats::dummy.coef(fit)
+  const <- as.numeric(dc[["(Intercept)"]])
+  lib <- function(vars) paste(noms[vars], collapse = " × ")
+  tab <- list(Terme = "Constante", Niveau = "", Effet = const)
+  lignes <- character(0); somme <- character(0)
+  for (t in termes) {
+    v <- dc[[t$formule]]; inv <- FALSE
+    if (is.null(v) && length(t$vars) == 2) { v <- dc[[paste0("f", t$vars[2], ":f", t$vars[1])]]; inv <- TRUE }
+    if (is.null(v)) next
+    nv <- names(v)
+    # les combinaisons suivent l'ordre des variables du terme tel que R l'a écrit : on les remet dans l'ordre déclaré (facteur 1 / facteur 2)
+    if (inv) { parts <- strsplit(nv, ":", fixed = TRUE); if (all(lengths(parts) == 2)) nv <- vapply(parts, function(s) paste(rev(s), collapse = ":"), "") }
+    nv <- gsub(":", " / ", nv, fixed = TRUE)
+    tab$Terme <- c(tab$Terme, rep(lib(t$vars), length(v))); tab$Niveau <- c(tab$Niveau, nv); tab$Effet <- c(tab$Effet, as.numeric(v))
+    somme <- c(somme, sprintf("E[%s]", lib(t$vars)))
+    lignes <- c(lignes, sprintf("  E[%s] : %s", lib(t$vars), paste(sprintf("%s → %s", nv, vapply(as.numeric(v), signe_fr, "", d = 4, esp = FALSE)), collapse = " ; ")))
+  }
+  lignes <- c(sprintf("%s = %s %s", nom_y, fr(const, 5), paste("+", somme, collapse = " ")),
+              "où E[terme] est l'effet du niveau choisi pour ce terme (écart à la constante, valeurs ci-dessous) :", lignes)
+  # forme codée −1 / +1 : facteurs à deux niveaux, interactions accompagnées de leurs deux facteurs
+  tous2 <- all(vapply(vars_f, function(j) nlevels(P$D[[j]]) == 2, TRUE))
+  mains <- unlist(lapply(termes, function(t) if (length(t$vars) == 1) t$vars))
+  hier <- all(vapply(termes, function(t) length(t$vars) == 1 || all(t$vars %in% mains), TRUE))
+  if (tous2 && hier) {
+    dd <- data.frame(y = d$y)
+    for (j in vars_f) dd[[paste0("x", j)]] <- ifelse(as.integer(d[[paste0("f", j)]]) == 2L, 1, -1)
+    form <- paste(vapply(termes, function(t) paste0("x", t$vars, collapse = ":"), ""), collapse = " + ")
+    ft <- stats::lm(stats::as.formula(paste("y ~", form)), dd)
+    cf <- stats::coef(ft)
+    termes_txt <- vapply(seq_along(termes), function(i) {
+      nm <- paste0("x", termes[[i]]$vars, collapse = ":"); b <- as.numeric(cf[nm]); sprintf("%s %s", signe_fr(b, 4), lib(termes[[i]]$vars)) }, "")
+    niv <- vapply(vars_f, function(j) sprintf("%s : −1 = %s, +1 = %s", noms[j], levels(P$D[[j]])[1], levels(P$D[[j]])[2]), "")
+    lignes <- c(lignes, "", sprintf("En variables codées : %s = %s %s", nom_y, fr(as.numeric(cf["(Intercept)"]), 5), paste(termes_txt, collapse = " ")),
+                paste0("  Codage : ", paste(niv, collapse = " ; ")))
+  }
+  list(lignes = lignes, tab = tab)
+}
+
 analyser_taguchi <- function(ctx, par) {
   alpha <- ctx$alpha
   P <- preparer_taguchi(ctx, par)
@@ -176,6 +230,14 @@ analyser_taguchi <- function(ctx, par) {
   A_r <- analyse_unitaire(P, rsb, auto, alpha)
   A_m <- analyse_unitaire(P, moy, auto, alpha)
   avert <- character(0)
+  nl <- vapply(seq_len(k), function(j) nlevels(P$D[[j]]), 1L)
+  for (i in seq_along(P$termes)) {
+    t <- P$termes[[i]]
+    if (length(t$vars) != 2) next
+    att <- (nl[t$vars[1]] - 1) * (nl[t$vars[2]] - 1)
+    if (A_r$df[i] == 0) avert <- c(avert, sprintf("L'interaction %s n'est pas estimable avec ce plan : elle est confondue avec un facteur ou avec une autre interaction déclarée.", t$label))
+    else if (A_r$df[i] < att) avert <- c(avert, sprintf("L'interaction %s n'est que partiellement estimable (%d degré(s) de liberté sur %d) : elle est en partie confondue avec un autre terme.", t$label, as.integer(A_r$df[i]), as.integer(att)))
+  }
   lignes <- c(sprintf("Type de rapport signal/bruit : %s.", TYPES_RSB[[P$type]]),
               sprintf("Réponses utilisées : %s (%d essais).", paste(P$reps, collapse = ", "), P$N),
               "Le rapport signal/bruit (RSB) est toujours à maximiser : le niveau optimal d'un facteur est celui dont le RSB moyen est le plus élevé.")
@@ -226,6 +288,12 @@ analyser_taguchi <- function(ctx, par) {
   lignes <- c(lignes, "", sprintf("RSB prévu à l'optimum : %s (référence : %s, gain : %s dB).", fr(pr_o[1], 4), fr(pr_r[1], 4), fr(pr_o[1] - pr_r[1], 3)),
               sprintf("Moyenne prévue à l'optimum : %s (référence : %s).", fr(pr_o[2], 4), fr(pr_r[2], 4)), conf_txt,
               "Le modèle de prévision est additif sur les facteurs (et interactions) significatifs ; il doit être confirmé par des essais à la configuration optimale.")
+  # équation du modèle (termes retenus)
+  eq_r <- equation_taguchi(ctx, P, A_r, "RSB"); eq_m <- equation_taguchi(ctx, P, A_m, "Moyenne")
+  lignes <- c(lignes, "", "Équation du modèle pour le RSB (termes non regroupés dans l'erreur) :", eq_r$lignes,
+              "", "Équation du modèle pour la moyenne :", eq_m$lignes)
+  if (!is.null(eq_r$tab)) tables[["Effets_du_modèle_—_RSB"]] <- eq_r$tab
+  if (!is.null(eq_m$tab)) tables[["Effets_du_modèle_—_moyenne"]] <- eq_m$tab
   # figures
   figs <- c(fig_effets_taguchi(ctx, P, tr$M, rsb, "RSB moyen (dB)", "Effets principaux sur le rapport signal/bruit", "01_effets_rsb.png"),
             fig_effets_taguchi(ctx, P, tm$M, moy, "Moyenne", "Effets principaux sur la moyenne", "02_effets_moyenne.png"),
@@ -234,6 +302,27 @@ analyser_taguchi <- function(ctx, par) {
   concl <- sprintf("Optimum : %s ; RSB prévu %s dB.", paste(sprintf("%s=%s", noms, op$choix), collapse = ", "), fr(pr_o[1], 3))
   list(titre = sprintf("Plan de Taguchi — analyse (%s)", TYPES_RSB[[P$type]]), lignes = lignes, tables = tables, figures = figs, avertissements = avert, conclusion = concl,
        optimum = as.list(setNames(op$choix, noms)), tables_libres = list("Résultats_par_essai"))
+}
+
+# Prévision : un point par configuration, avec l'intervalle de confirmation, pour le RSB et pour la moyenne
+fig_prevision_taguchi <- function(ctx, rs, mo, marge_r, marge_m, nom) {
+  n <- length(rs)
+  ouvrir_png(ctx$dossier, nom, ctx$ech, 900, 480)
+  op <- graphics::par(no.readonly = TRUE); on.exit({ graphics::par(op); fermer_png() })
+  graphics::par(mfrow = c(1, 2), mar = c(4.2, 4.2, 2.6, 1.2), oma = c(0, 0, 2, 0))
+  un <- function(v, m, ylab, titre) {
+    m <- if (is.na(m)) 0 else m
+    yl <- range(c(v - m, v + m)); yl <- yl + c(-0.12, 0.12) * max(diff(yl), 1e-9)
+    graphics::plot(seq_len(n), v, pch = 19, col = COL_BLEU, cex = 1.4, ylim = yl, xlim = c(0.5, n + 0.5), xaxt = "n", xlab = "Configuration", ylab = ylab, main = titre)
+    graphics::axis(1, at = seq_len(n))
+    if (m > 0) graphics::arrows(seq_len(n), v - m, seq_len(n), v + m, angle = 90, code = 3, length = 0.06, col = COL_BLEU, lwd = 1.5)
+    graphics::text(seq_len(n), v, fr(v, 3), pos = 4, cex = 0.8, offset = 0.8)
+    graphics::box(col = COL_GRIS)
+  }
+  un(rs, marge_r, "RSB prévu", "Rapport signal/bruit")
+  un(mo, marge_m, "Moyenne prévue", "Moyenne")
+  graphics::mtext("Prévision (barres : intervalle de confirmation)", outer = TRUE, font = 2)
+  nom
 }
 
 prevoir_taguchi <- function(ctx, par) {
@@ -250,7 +339,7 @@ prevoir_taguchi <- function(ctx, par) {
   rs <- vapply(cfgs, function(c) prediction_cfg(ctx, P, A_r, c), 0); mo <- vapply(cfgs, function(c) prediction_cfg(ctx, P, A_m, c), 0)
   tab$RSB_prévu <- rs; tab$Marge_RSB <- rep(ic_r[1], length(rs)); tab$Moyenne_prévue <- mo; tab$Marge_moyenne <- rep(ic_m[1], length(rs))
   avert <- if (is.na(ic_r[1])) "Marges non calculables : aucun degré de liberté pour l'erreur." else character(0)
-  list(titre = "Prévision — plan de Taguchi", tables = list(Prévisions = tab), figures = character(0), avertissements = avert,
+  list(titre = "Prévision — plan de Taguchi", tables = list(Prévisions = tab), figures = fig_prevision_taguchi(ctx, rs, mo, ic_r[1], ic_m[1], "prevision_taguchi.png"), avertissements = avert,
        lignes = c(sprintf("Type de RSB : %s.", TYPES_RSB[[P$type]]),
                   sprintf("Marges : intervalle de confirmation (%d essai(s) de confirmation, risque %s).", as.integer(r_conf), fr(alpha, 3)),
                   "Modèle additif sur les termes significatifs du RSB et de la moyenne."),
